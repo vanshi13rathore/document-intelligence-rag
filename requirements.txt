@@ -1,0 +1,7 @@
+# Pinned versions verified with Python 3.12
+pymupdf==2.3
+streamlit==1.68.0
+python-dotenv==1.2.4
+google-genai==3.11.1
+pinecone==11.0.0
+pytest==9.2.0

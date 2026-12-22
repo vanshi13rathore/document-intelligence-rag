@@ -1,0 +1,104 @@
+{
+  "dataset_name": "sample.pdf retrieval evaluation",
+  "source_document": "data/sample.pdf",
+  "source_doc_id": "7411267b7e20b7681c61cdc0360942b53a649d895d1e2edf6f4e5669fcb339f5",
+  "notes": "Facts and page numbers were checked against data/sample.pdf. Evidence terms are literal phrases from the expected pages, checked against the default chunking. Unrelated questions have no expected answer in the document.",
+  "questions": [
+    {
+      "id": "q01",
+      "category": "relevant",
+      "question": "When a heap does not state its strategy, which heap strategy should you assume?",
+      "expected_answer": "Use the min-heap strategy.",
+      "evidence_terms": ["assume that it uses the min-heap strategy"],
+      "expected_pages": [54]
+    },
+    {
+      "id": "q02",
+      "category": "relevant",
+      "question": "What key does the heap Remove algorithm promote from the subtree during deletion?",
+      "expected_answer": "It promotes the smallest key from the subtree.",
+      "evidence_terms": ["promote smallest key from subtree"],
+      "expected_pages": [49]
+    },
+    {
+      "id": "q03",
+      "category": "relevant",
+      "question": "Which data structure stores the nodes that have not yet been visited in breadth-first traversal?",
+      "expected_answer": "A queue.",
+      "evidence_terms": ["queue to store those nodes that have yet to be visited"],
+      "expected_pages": [41]
+    },
+    {
+      "id": "q04",
+      "category": "relevant",
+      "question": "What is the space and time complexity of merge sort as stated in the book?",
+      "expected_answer": "O(n log n).",
+      "evidence_terms": ["space time complexity", "O(n log n)"],
+      "expected_pages": [74]
+    },
+    {
+      "id": "q05",
+      "category": "relevant",
+      "question": "How many queues does the radix sort algorithm use?",
+      "expected_answer": "Ten queues, held in an array indexed by digit (Queue[10]).",
+      "evidence_terms": ["Queue[10]"],
+      "expected_pages": [81]
+    },
+    {
+      "id": "q06",
+      "category": "relevant",
+      "question": "In what order does inorder traversal yield the values of a binary search tree?",
+      "expected_answer": "Values are yielded in their comparison order (sorted order).",
+      "evidence_terms": ["comparison order"],
+      "expected_pages": [40]
+    },
+    {
+      "id": "u01",
+      "category": "unrelated",
+      "question": "How does quantum error correction protect qubits from noise?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    },
+    {
+      "id": "u02",
+      "category": "unrelated",
+      "question": "What is the capital city of Australia?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    },
+    {
+      "id": "u03",
+      "category": "unrelated",
+      "question": "How do you bake sourdough bread at home?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    },
+    {
+      "id": "u04",
+      "category": "unrelated",
+      "question": "What caused the 2008 global financial crisis?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    },
+    {
+      "id": "u05",
+      "category": "unrelated",
+      "question": "How does photosynthesis convert sunlight into chemical energy in plants?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    },
+    {
+      "id": "u06",
+      "category": "unrelated",
+      "question": "Who won the 2022 FIFA World Cup?",
+      "expected_answer": null,
+      "evidence_terms": [],
+      "expected_pages": []
+    }
+  ]
+}
