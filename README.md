@@ -4,6 +4,10 @@ A PDF question-answering system built with Python, Google Gemini, Pinecone, and 
 
 Upload PDF files. The app extracts text page by page, splits it into chunks, creates embeddings with Gemini, and stores them in Pinecone. When you ask a question, the app finds the most similar chunks and asks Gemini to answer **only from those chunks**. Each answer shows the source file names and page numbers. Follow-up questions use the recent conversation.
 
+## Problem statement
+
+Useful information is often locked inside long PDF files. Reading every file by hand is slow, and a general chatbot can answer without evidence or invent details. This project provides a practical document question-answering workflow: it indexes PDF text, retrieves the most relevant passages, limits each answer to those passages, and shows the file name and page for checking. Users can also limit chat to one selected PDF. The project is designed for local use and portfolio review; it is not a hosted multi-user product.
+
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-red)
 ![Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-orange)
@@ -15,14 +19,15 @@ Upload PDF files. The app extracts text page by page, splits it into chunks, cre
 - Page-by-page text extraction with PyMuPDF. Empty, corrupted, encrypted, and scanned PDFs give clear messages.
 - Configurable chunk size and overlap. Chunk metadata keeps document ID, file name, page number, and chunk index.
 - Gemini embeddings (`gemini-embedding-001`, 768 dimensions) for both documents and questions.
-- Rate limiting by number of embedded texts per minute, and retries that respect Gemini's `RetryInfo.retryDelay` on HTTP 429 responses.
-- Persistent SQLite cache for question embeddings. The same question reuses its saved vector without a new Gemini call.
+- Thread-safe rate limiting by number of embedded texts per minute, and retries for embeddings and answers that respect Gemini's `RetryInfo.retryDelay` on HTTP 429 responses. Long daily-quota waits fail at once with a clear message instead of blocking the app.
+- Persistent SQLite cache for question embeddings. The same question reuses its saved vector without a new Gemini call. Temporary SQLite lock errors do not disable the cache permanently.
 - Resumable ingestion: chunks already stored in Pinecone are not embedded or stored again. Upload the same file again to continue after a failure.
-- Pinecone storage with an index check, namespace isolation, and replace/delete per document.
+- Pinecone storage with real SDK schema validation, namespace isolation, and replace/delete per document. Interrupted file-name updates are detected and completed on retry.
 - Similarity search with configurable `top_k` and minimum score.
-- Grounded answers with Gemini, source citations in the form `[filename, page N]`, and an explicit "not found" answer when no relevant text exists.
+- Grounded answers with Gemini, source citations in the form `[filename, page N]`, and an explicit "not found" answer when no relevant text exists. Refusal answers do not show unrelated source cards.
 - Conversation history for follow-up questions.
 - Streamlit chat interface with token-by-token streamed answers, indexing status, document list, source references, error messages, and a clear-conversation button.
+- Per-PDF chat scope: choose **All Documents** or one PDF. One PDF filters retrieval inside Pinecone with its `doc_id`, so other PDFs cannot enter the answer context. History is cleared when the scope changes, and deleting the active PDF resets the selector to **All Documents**.
 - Command-line tool for the same operations.
 
 ## Architecture
@@ -70,10 +75,16 @@ flowchart TD
 1. **Load**: `load_pdf` checks the file, opens it with PyMuPDF, and extracts text for each page. It returns a `LoadedDocument` with a SHA-256 `doc_id`, title, author, and page count.
 2. **Chunk**: `chunk_document` splits each page into pieces of at most `CHUNK_SIZE` characters. Consecutive chunks overlap by about `CHUNK_OVERLAP` characters. Breaks prefer paragraph, line, sentence, or word boundaries. Chunk IDs look like `<doc_id[:16]>-p0003-c0012`, so they are stable for the same file.
 3. **Embed**: `GeminiEmbedder.embed_documents` sends chunks in batches with `task_type=RETRIEVAL_DOCUMENT` and `output_dimensionality=EMBEDDING_DIMENSION`. A rate limiter allows at most `GEMINI_EMBED_TEXTS_PER_MINUTE` texts in any 60-second window, across batches. On HTTP 429 responses, the retry waits for Gemini's `RetryInfo.retryDelay` (or `Retry-After` header) plus a small margin. Exponential backoff is used only when no wait time is given. A wait longer than 120 seconds (for example, a daily quota reset in 19 to 21 hours) is not slept: the embedder fails at once and shows a quota error in the UI. Daily quota errors fail without a retry.
-4. **Store**: `RagPipeline.ingest_pdf` first lists stored chunk IDs for the document. It embeds and upserts only the missing chunks, one batch at a time, so stored progress is kept when a later batch fails. After the last batch, it checks that every chunk ID exists in Pinecone. Old chunk IDs from a different version are deleted. If the same file is uploaded again, stored chunks are reused and not embedded again.
-5. **Retrieve**: `Retriever.retrieve` embeds the question with `task_type=RETRIEVAL_QUERY`, then asks Pinecone for the `TOP_K` nearest chunks and drops results below `MIN_SIMILARITY_SCORE`.
-6. **Generate**: `AnswerGenerator.generate` sends a strict system prompt, the excerpts, recent history, and the question to Gemini. If no chunks pass the threshold, it returns a fixed "not found" message without calling Gemini. The Streamlit UI uses `AnswerGenerator.stream` and `generate_content_stream` to show text as it arrives. The CLI uses the non-streaming path.
-7. **Cite**: the answer includes `[filename, page N]` citations. After streaming ends, invalid citations are removed, the final text replaces the streamed text if needed, and the source list is built only from the retrieved chunks.
+4. **Store**: `RagPipeline.ingest_pdf` first lists stored chunk IDs for the document and checks all stored filenames. It embeds and upserts only the missing chunks, one batch at a time, so stored progress is kept when a later batch fails. After the last batch, it checks that every chunk ID exists in Pinecone. Old chunk IDs from a different version are deleted. If the same bytes are uploaded again, stored chunks are reused and not embedded again. If the bytes are unchanged but the file name is new, or a previous rename stopped partway, every affected chunk is stored again with the current file name. If the file name matches an older document with different bytes, the old version is removed only after the new version is verified.
+5. **Retrieve**: `Retriever.retrieve` embeds the question with `task_type=RETRIEVAL_QUERY`, then asks Pinecone for the `TOP_K` nearest chunks and drops results below `MIN_SIMILARITY_SCORE`. When one PDF is selected in the UI, the Pinecone query includes a `doc_id` filter.
+6. **Generate**: `AnswerGenerator.generate` sends a strict system prompt, the excerpts, recent history, and the question to Gemini. If no chunks pass the threshold, it returns a fixed "not found" message without calling Gemini. Rate-limit retries respect `RetryInfo.retryDelay`; a daily quota wait that is too long fails immediately with a quota message. The Streamlit UI uses `AnswerGenerator.stream` and `generate_content_stream` to show text as it arrives. The CLI uses the non-streaming path.
+7. **Cite**: the answer includes `[filename, page N]` citations. After streaming ends, invalid citations are removed, the final text replaces the streamed text if needed, and the source list is built only from the retrieved chunks. If the model refuses because the excerpts do not answer the question, the source list is empty. If Gemini stops at the output token limit, the answer includes a short note that it may be incomplete.
+
+### Document-specific chat filtering
+
+In the **AI assistant** section, the **Chat with** selector offers **All Documents** and each indexed PDF. With **All Documents**, the query searches the whole namespace. With one PDF selected, the UI passes its document ID to `RagPipeline.stream_answer`, then to `Retriever.retrieve`, and finally to `PineconeStore.query`, which applies `filter={"doc_id": {"$eq": doc_id}}` inside Pinecone. The store also drops any returned chunk that does not match the selected document. Therefore only chunks from that PDF can enter the model context and the source list.
+
+Changing the selected PDF clears the model conversation history. This stops earlier answers from another PDF from being sent as context. The visible chat messages remain in the session. Deleting the active PDF resets the selector to **All Documents**.
 
 ### Query embedding cache
 
@@ -86,7 +97,7 @@ How it works:
 3. On a hit, the app reads the saved vector, checks the stored model and dimension, and checks that the vector has the right length and only finite numbers. A bad row is ignored and rebuilt.
 4. On a miss, the app calls Gemini, validates the vector, and saves it. A failed Gemini call saves nothing.
 5. Two threads in one process that ask the same question at the same time share a per-key lock, so only one thread calls Gemini. The second thread reads the saved vector after the lock is released. Different questions use different locks and do not block each other.
-6. If the database file is corrupted or cannot be opened, the app logs a warning and uses Gemini without the cache. It never deletes, renames, or overwrites the bad file.
+6. If the database is temporarily locked, the read or write is skipped for that question and the cache stays enabled. Later questions try the database again. If the database file is corrupted or cannot be opened, the app logs a warning and uses Gemini without the cache. It never deletes, renames, or overwrites the bad file.
 
 Where the database is stored:
 
@@ -115,10 +126,12 @@ Cache limitations:
 
 ```
 document-intelligence-rag/
+├── .github/workflows/ci.yml      # GitHub Actions: install and run tests
 ├── app/
 │   ├── __init__.py
 │   ├── config.py                 # env settings and validation
-│   ├── models.py                 # shared dataclasses (added for clean imports)
+│   ├── models.py                 # shared dataclasses
+│   ├── retry.py                  # shared Gemini retry and quota helpers
 │   ├── main.py                   # CLI: status, create-index, ingest, ask, delete
 │   ├── ingestion/
 │   │   ├── __init__.py
@@ -149,13 +162,17 @@ document-intelligence-rag/
 │   ├── helpers.py                # builds small PDFs in memory for tests
 │   ├── test_pdf_loader.py
 │   ├── test_chunker.py
-│   ├── test_embedder.py          # added: embedding validation and retries
-│   ├── test_pinecone_store.py    # added: store behavior with a fake client
+│   ├── test_embedder.py
+│   ├── test_embedding_cache.py
+│   ├── test_pinecone_store.py
 │   ├── test_retriever.py
-│   ├── test_answer_generator.py  # added: prompt, history, not-found path
-│   ├── test_retrieval_eval.py    # added: retrieval evaluation with fake responses
-│   ├── test_threshold_sweep.py   # added: threshold sweep calculations with fakes
-│   └── test_rag_pipeline.py
+│   ├── test_answer_generator.py
+│   ├── test_retrieval_eval.py
+│   ├── test_threshold_sweep.py
+│   ├── test_config.py
+│   ├── test_main.py
+│   ├── test_rag_pipeline.py
+│   └── test_streamlit_app.py
 ├── data/
 │   └── .gitkeep
 ├── .env.example
@@ -164,8 +181,6 @@ document-intelligence-rag/
 ├── README.md
 └── streamlit_app.py
 ```
-
-`app/models.py`, `tests/helpers.py`, and three test files are additions to the original structure. They avoid circular imports and cover embedding, store, and generation behavior.
 
 ## Technologies
 
@@ -286,7 +301,7 @@ python -m app.main delete <doc_id or prefix>        # delete one document's chun
 
 The evaluation module checks retrieval quality without changing the production pipeline. It does not change `TOP_K`, `MIN_SIMILARITY_SCORE`, chunking, embeddings, or ingestion. It uses the chunks that are already indexed in Pinecone and only reads from the index.
 
-The dataset is in `app/evaluation/dataset.json`. It contains 6 questions whose answers are in `data/sample.pdf` and 6 unrelated questions whose answers are not in the document. The expected answers, page numbers, and evidence terms were checked against `data/sample.pdf`. The dataset is separate from the app.
+The dataset is in `app/evaluation/dataset.json`. It contains 6 questions whose answers are in `data/sample.pdf` and 6 unrelated questions whose answers are not in the document. The expected answers, page numbers, and evidence terms were checked against `data/sample.pdf`. The dataset also stores `source_doc_id`. Both evaluation scripts filter Pinecone queries to that document ID, and a relevant chunk must have the same `doc_id`. Other PDFs in the same namespace therefore do not change the metrics. The dataset is separate from the app.
 
 Run it after you index `data/sample.pdf`:
 
@@ -311,7 +326,7 @@ python -m app.evaluation.retrieval_eval --top-k 10
 The report records, for each question:
 
 - Retrieved chunk IDs and similarity scores for the top `TOP_K` results (asked from Pinecone without a threshold, so low scores stay visible).
-- Whether each chunk is relevant. For answerable questions, a chunk is relevant when it is on an expected page and contains an evidence term. For unrelated questions, every chunk is marked not relevant.
+- Whether each chunk is relevant. For answerable questions, a chunk is relevant when it belongs to the dataset source document, is on an expected page, and contains an evidence term. For unrelated questions, every chunk is marked not relevant.
 - Whether the expected answer is present in the chunk. This is true when the chunk contains all evidence terms for an answerable question.
 - Whether the chunk passed `MIN_SIMILARITY_SCORE`, and the chunk IDs in the context after the threshold.
 
@@ -323,7 +338,7 @@ Summary metrics:
 - **Expected answer present rate**: share of answerable questions whose context contains all evidence terms.
 - **Unrelated-query false-positive rate at the current threshold**: share of unrelated questions with at least one chunk at or above `MIN_SIMILARITY_SCORE`.
 
-The evaluation prints question IDs, chunk IDs, pages, scores, and yes/no labels. It never prints chunk text or API keys. The tests use fake Pinecone responses and need no API keys or network access.
+The evaluation prints question IDs, chunk IDs, pages, scores, and yes/no labels. It never prints chunk text or API keys. The tests use fake Pinecone responses and need no API keys or network access. The threshold sweep uses the same document-scoped candidate retrieval.
 
 ### Threshold sensitivity analysis
 
@@ -380,26 +395,29 @@ Limitations of this small dataset:
 
 ```bash
 source .venv/bin/activate
-pytest -q
+pytest -q -p no:cacheprovider
 ```
 
-The tests do not need real API keys or network access. Gemini and Pinecone calls are replaced with fakes. Tests cover:
+The tests do not need real API keys or network access. Gemini and Pinecone calls are replaced with fakes. GitHub Actions runs the compile check and test suite on pushes and pull requests using `.github/workflows/ci.yml`. Tests cover:
 
-- PDF text extraction, page numbers, metadata, and PDF ID
+- PDF text extraction, page numbers, metadata, PDF ID, and file-size checks before reading a file
 - Empty, non-PDF, corrupted, encrypted, and scanned PDFs
 - Chunk size, overlap, complete text coverage, metadata, and stable IDs
-- Embedding input validation, batching, dimension checks, rate limiting, `RetryInfo.retryDelay`, and retries
-- Query embedding cache: first call, cache hit, restart persistence, separate questions, model and dimension changes, bad stored vectors, failed API calls, corrupted database handling, per-key thread locks, no question text in logs
-- Pinecone index validation and creation, upsert, query filtering, ID listing/deleting, list, and per-document delete
+- Embedding input validation, batching, dimension checks, thread-safe rate limiting, `RetryInfo.retryDelay`, daily-quota handling, and retries
+- Answer generation: prompt content, source list, history, not-found and refusal paths, citation cleaning, retries, `RetryInfo.retryDelay`, and daily-quota handling
+- Query embedding cache: first call, cache hit, restart persistence, separate questions, model and dimension changes, bad stored vectors, failed API calls, corrupted database handling, temporary database locks, per-key thread locks, and no question text in logs
+- Pinecone index validation with real SDK models, creation, upsert response checks, query filtering, document scope, ID listing/deleting, filename checks, list, and per-document delete
 - Retrieval settings and empty results
-- Grounded prompt content, source list, history, not-found path, retries
-- Full pipeline: ingest, reuse, resumable partial failures, stale chunk cleanup, final verification, ask, history
+- Evaluation dataset validation, source document scoping, retrieval metrics, and threshold sweep calculations
+- Streamlit UI with AppTest: upload states, search, sidebar, PDF-specific chat scope, history reset on scope change, deletion confirmation, cancellation, failure handling, and readable theme CSS
+- Full pipeline: ingest, reuse, resumable partial failures, stale chunk cleanup, interrupted rename recovery, final verification, scoped ask/stream, refusal sources, and history
 
 ## Security notes
 
+- There is no login or access control. Anyone who can open the app can upload, ask questions, and delete documents. Do not expose it publicly without adding authentication in front of it.
 - API keys come only from environment variables. `.env.example` contains placeholders only.
 - `.env`, `.venv`, and uploaded data are ignored by git.
-- Keys are never logged or shown in the UI. Errors show the API message, not the key.
+- Keys are never logged or shown in the UI. Errors show the API message, not the key. `Settings` hides both API keys from its text representation.
 - Uploads must have a `.pdf` name, valid PDF header, readable structure, and be within the size limit.
 - The app never runs shell commands, including text produced by the model. The system prompt also tells the model to ignore instructions found inside documents.
 - The model is instructed to use only retrieved excerpts. This lowers, but cannot fully remove, the risk of a wrong answer.
@@ -419,5 +437,15 @@ The tests do not need real API keys or network access. Gemini and Pinecone calls
 - **Live verification**: the included tests use fakes. Real Gemini and Pinecone calls must be checked with your own keys.
 - **Streaming errors after partial text**: streaming retries only happen before the first text chunk, so users do not see repeated text. If the stream breaks later, the UI shows the partial text and an error, and does not save the incomplete answer or add it to history.
 - **Resume needs the same file and chunk settings**: stored chunks are matched by chunk ID, which comes from the file bytes and chunk settings. If you change `CHUNK_SIZE` or `CHUNK_OVERLAP` between attempts, the old chunks are treated as stale and replaced after the new chunks are stored.
-- **Query cache scope**: only exact questions after Unicode and whitespace normalization hit the cache. There is no expiry or size cap. Duplicate-call protection is per process only; separate processes can still make the same Gemini call. A corrupted cache file is left in place and questions use the API without caching.
+- **Query cache scope**: only exact questions after Unicode and whitespace normalization hit the cache. There is no expiry or size cap. Duplicate-call protection is per process only; separate processes can still make the same Gemini call. A temporarily locked cache falls back to uncached calls and retries later. A corrupted cache file is left in place and questions use the API without caching until you remove or move the file.
+- **Pinecone visibility delay**: upserts and deletes can take a short time to appear in `list` and `fetch` results. Ingestion verifies new chunks with bounded retries before removing old chunks. A delete uses a server-side `doc_id` filter in the configured namespace, and the library list may lag briefly after the delete call returns.
 - **Rate limit is a setting, not a guarantee**: `GEMINI_EMBED_TEXTS_PER_MINUTE=100` counts texts, not API calls, and a batch cannot be larger than this value. If your quota is lower, lower this value. If the daily quota is exhausted, the app shows a clear error at once and does not wait for the quota reset. Ingestion can be continued later with the same file.
+
+## Future improvements
+
+- Add authentication and per-user document namespaces before any public deployment.
+- Add OCR for scanned PDFs and show skipped-page warnings in the upload result.
+- Replace the full vector-ID scan in `list_documents` with a small document registry table for large libraries.
+- Re-evaluate `MIN_SIMILARITY_SCORE` and `TOP_K` on a larger, multi-document labeled dataset before changing defaults.
+- Add a separate development requirements file or lock file if the test toolchain grows.
+- Add automated browser tests for the Streamlit UI in addition to the current AppTest tests.

@@ -100,6 +100,8 @@ class QueryEmbeddingCache:
         self.path = str(path)
         self.timeout_seconds = float(timeout_seconds)
         self._disabled = False
+        self._initialized = False
+        self._setup_guard = threading.Lock()
         self._setup()
 
     @property
@@ -120,6 +122,18 @@ class QueryEmbeddingCache:
                 logger.debug("Query embedding cache error", exc_info=exc)
         self._disabled = True
 
+    @staticmethod
+    def _is_transient_lock_error(exc: BaseException) -> bool:
+        """Return True for a temporary SQLite busy or locked error."""
+        code = getattr(exc, "sqlite_errorcode", None)
+        if isinstance(code, int) and (code & 0xFF) in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            return True
+        text = str(exc).lower()
+        return "locked" in text or "busy" in text
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=self.timeout_seconds)
@@ -132,16 +146,37 @@ class QueryEmbeddingCache:
             conn.close()
 
     def _setup(self) -> None:
-        try:
-            if self.path != ":memory:":
-                parent = Path(self.path).parent
-                parent.mkdir(parents=True, exist_ok=True)
-            with self._connection() as conn:
-                conn.execute(_SCHEMA_SQL)
-        except (sqlite3.Error, OSError) as exc:
-            # Never delete, rename, or overwrite a bad database. Keep the
-            # original file untouched and run without the cache.
-            self._disable("cannot open or initialize the database", exc)
+        with self._setup_guard:
+            if self._initialized or self._disabled:
+                return
+            try:
+                if self.path != ":memory:":
+                    parent = Path(self.path).parent
+                    parent.mkdir(parents=True, exist_ok=True)
+                with self._connection() as conn:
+                    conn.execute(_SCHEMA_SQL)
+                self._initialized = True
+            except (sqlite3.Error, OSError) as exc:
+                if self._is_transient_lock_error(exc):
+                    # A temporary lock is not a broken database. Try again on
+                    # the next question instead of disabling the cache forever.
+                    logger.warning(
+                        "Query embedding cache is temporarily locked at '%s'. "
+                        "Questions will use the Gemini API without the cache "
+                        "for now. The cache will retry later.",
+                        self.path,
+                    )
+                else:
+                    # Never delete, rename, or overwrite a bad database. Keep
+                    # the original file untouched and run without the cache.
+                    self._disable("cannot open or initialize the database", exc)
+
+    def _ensure_initialized(self) -> bool:
+        if self._disabled:
+            return False
+        if not self._initialized:
+            self._setup()
+        return self._initialized
 
     @staticmethod
     def build_key(
@@ -167,7 +202,7 @@ class QueryEmbeddingCache:
 
     def get(self, key: str, *, model: str, dimension: int) -> list[float] | None:
         """Return a validated cached vector, or None on a miss or bad data."""
-        if self._disabled:
+        if not self._ensure_initialized():
             return None
         try:
             with self._connection() as conn:
@@ -177,6 +212,13 @@ class QueryEmbeddingCache:
                     (key,),
                 ).fetchone()
         except (sqlite3.Error, OSError) as exc:
+            if self._is_transient_lock_error(exc):
+                logger.warning(
+                    "Query embedding cache read skipped because the database is "
+                    "temporarily locked (key=%s).",
+                    self.key_prefix(key),
+                )
+                return None
             self._disable("database read failed", exc)
             return None
         if row is None:
@@ -205,7 +247,7 @@ class QueryEmbeddingCache:
         dimension: int,
     ) -> bool:
         """Store a validated vector. Return False when nothing was saved."""
-        if self._disabled:
+        if not self._ensure_initialized():
             return False
         if not _is_valid_vector(vector, dimension):
             logger.warning(
@@ -224,6 +266,13 @@ class QueryEmbeddingCache:
                     (key, model, dimension, payload, created_at),
                 )
         except (sqlite3.Error, OSError) as exc:
+            if self._is_transient_lock_error(exc):
+                logger.warning(
+                    "Query embedding cache write skipped because the database is "
+                    "temporarily locked (key=%s).",
+                    self.key_prefix(key),
+                )
+                return False
             self._disable("database write failed", exc)
             return False
         return True

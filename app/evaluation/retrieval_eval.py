@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.config import ConfigError, Settings, load_settings
-from app.embeddings.embedder import GeminiEmbedder
+from app.embeddings.embedder import GeminiEmbedder, batch_size_for_rate
 from app.models import RetrievedChunk
 from app.vector_store.pinecone_store import PineconeStore
 
@@ -38,7 +38,11 @@ class QueryEmbedder(Protocol):
 
 class VectorSearcher(Protocol):
     def query(
-        self, vector: list[float], top_k: int, min_score: float | None = None
+        self,
+        vector: list[float],
+        top_k: int,
+        min_score: float | None = None,
+        doc_id: str | None = None,
     ) -> list[RetrievedChunk]: ...
 
 
@@ -52,6 +56,7 @@ class EvalQuestion:
     expected_answer: str | None
     evidence_terms: tuple[str, ...]
     expected_pages: tuple[int, ...]
+    source_doc_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,7 +143,9 @@ def _contains_term(text: str, term: str) -> bool:
     return _clean_text(term) in _clean_text(text)
 
 
-def _parse_question(raw: Any, index: int) -> EvalQuestion:
+def _parse_question(
+    raw: Any, index: int, source_doc_id: str | None = None
+) -> EvalQuestion:
     if not isinstance(raw, dict):
         raise ValueError(f"Question at index {index} must be a JSON object.")
     qid = str(raw.get("id") or "").strip()
@@ -193,6 +200,7 @@ def _parse_question(raw: Any, index: int) -> EvalQuestion:
         expected_answer=expected_answer,
         evidence_terms=evidence_terms,
         expected_pages=expected_pages,
+        source_doc_id=source_doc_id,
     )
 
 
@@ -210,7 +218,17 @@ def load_dataset(path: str | Path = DEFAULT_DATASET_PATH) -> list[EvalQuestion]:
     if not isinstance(raw_questions, list):
         raise ValueError("Evaluation dataset must contain a 'questions' list.")
 
-    questions = [_parse_question(raw, index) for index, raw in enumerate(raw_questions)]
+    raw_source_doc_id = payload.get("source_doc_id")
+    source_doc_id: str | None = None
+    if raw_source_doc_id is not None:
+        if not isinstance(raw_source_doc_id, str) or not raw_source_doc_id.strip():
+            raise ValueError("Dataset 'source_doc_id' must be a non-empty string.")
+        source_doc_id = raw_source_doc_id.strip()
+
+    questions = [
+        _parse_question(raw, index, source_doc_id)
+        for index, raw in enumerate(raw_questions)
+    ]
     ids = [q.id for q in questions]
     if len(set(ids)) != len(ids):
         raise ValueError("Evaluation question IDs must be unique.")
@@ -232,6 +250,8 @@ def _label_chunk(question: EvalQuestion, chunk: RetrievedChunk) -> tuple[bool, b
     """Return (relevant, answer_present) for one chunk."""
     if question.category == "unrelated":
         return False, False
+    if question.source_doc_id is not None and chunk.doc_id != question.source_doc_id:
+        return False, False
     if chunk.page not in question.expected_pages:
         return False, False
     hits = [_contains_term(chunk.text, term) for term in question.evidence_terms]
@@ -251,7 +271,18 @@ def retrieve_labeled_candidates(
         raise ValueError("top_k must be greater than 0.")
     vector = embedder.embed_query(question.question)
     # Query without a threshold so scores below MIN_SIMILARITY_SCORE are visible.
-    chunks = list(store.query(vector, top_k=top_k, min_score=None))[:top_k]
+    # Scope the query to the dataset's source document when it is provided.
+    if question.source_doc_id is not None:
+        chunks = list(
+            store.query(
+                vector,
+                top_k=top_k,
+                min_score=None,
+                doc_id=question.source_doc_id,
+            )
+        )[:top_k]
+    else:
+        chunks = list(store.query(vector, top_k=top_k, min_score=None))[:top_k]
     labeled: list[LabeledCandidate] = []
     for chunk in chunks:
         relevant, answer_present = _label_chunk(question, chunk)
@@ -473,6 +504,7 @@ def run_evaluation(
             api_key=settings.require_gemini(),
             model=settings.embedding_model,
             dimension=settings.embedding_dimension,
+            batch_size=batch_size_for_rate(settings.gemini_embed_texts_per_minute),
             texts_per_minute=settings.gemini_embed_texts_per_minute,
             max_retries=settings.gemini_embed_max_retries,
         )

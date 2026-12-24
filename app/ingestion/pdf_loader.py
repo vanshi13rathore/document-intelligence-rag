@@ -106,11 +106,30 @@ def load_pdf(data: bytes, filename: str) -> LoadedDocument:
         doc.close()
 
 
-def load_pdf_file(path: str | Path) -> LoadedDocument:
-    """Load a PDF from a file path."""
+def _size_limit_message(path: Path, max_bytes: int) -> str:
+    limit_mb = max_bytes / (1024 * 1024)
+    return (
+        f"'{path.name}' is larger than the file size limit of "
+        f"{limit_mb:g} MB."
+    )
+
+
+def load_pdf_file(path: str | Path, *, max_bytes: int | None = None) -> LoadedDocument:
+    """Load a PDF from a file path, checking its size before reading it."""
     path = Path(path)
+    if max_bytes is not None:
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be greater than 0.")
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise PDFLoadError(f"Cannot read file '{path}': {exc}") from exc
+        if size > max_bytes:
+            raise PDFLoadError(_size_limit_message(path, max_bytes))
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise PDFLoadError(f"Cannot read file '{path}': {exc}") from exc
+    if max_bytes is not None and len(data) > max_bytes:
+        raise PDFLoadError(_size_limit_message(path, max_bytes))
     return load_pdf(data, path.name)

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pymupdf
 import pytest
 
-from app.ingestion.pdf_loader import PDFLoadError, compute_doc_id, load_pdf
+from app.ingestion.pdf_loader import (
+    PDFLoadError,
+    compute_doc_id,
+    load_pdf,
+    load_pdf_file,
+)
 from tests.helpers import make_pdf_bytes
 
 
@@ -70,6 +77,30 @@ def test_wrong_extension_is_rejected():
 
     with pytest.raises(PDFLoadError, match="not a PDF"):
         load_pdf(data, "notes.txt")
+
+
+def test_load_pdf_file_checks_size_before_reading(tmp_path, monkeypatch):
+    path = tmp_path / "big.pdf"
+    path.write_bytes(b"%PDF-1.7\n" + b"x" * 100)
+
+    def fail_read(_self):
+        raise AssertionError("read_bytes must not be called for an oversized file")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    with pytest.raises(PDFLoadError, match="file size limit"):
+        load_pdf_file(path, max_bytes=10)
+    with pytest.raises(ValueError, match="max_bytes"):
+        load_pdf_file(path, max_bytes=0)
+
+
+def test_load_pdf_file_reads_valid_pdf(tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(make_pdf_bytes(["File path text"]))
+
+    document = load_pdf_file(path, max_bytes=1024 * 1024)
+
+    assert document.filename == "report.pdf"
+    assert "File path text" in document.pages[0].text
 
 
 def test_encrypted_pdf_is_rejected():

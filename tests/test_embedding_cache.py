@@ -47,8 +47,17 @@ class CountingEmbedder:
         return [0.1, 0.2, 0.3, 0.4][: self.dimension]
 
 
-def make_cached(tmp_path, embedder=None, model=MODEL, dimension=DIMENSION, name="cache.sqlite3"):
-    cache = QueryEmbeddingCache(str(tmp_path / name))
+def make_cached(
+    tmp_path,
+    embedder=None,
+    model=MODEL,
+    dimension=DIMENSION,
+    name="cache.sqlite3",
+    timeout_seconds=5.0,
+):
+    cache = QueryEmbeddingCache(
+        str(tmp_path / name), timeout_seconds=timeout_seconds
+    )
     embedder = embedder or CountingEmbedder(dimension=dimension)
     wrapper = CachedQueryEmbedder(
         embedder, cache, model=model, dimension=dimension
@@ -344,6 +353,63 @@ def test_corrupted_row_does_not_break_uncached_queries(tmp_path):
     assert len(embedder.calls) == 1
     assert wrapper.embed_query("What is the refund policy?") == [0.1, 0.2, 0.3]
     assert len(embedder.calls) == 1
+
+
+# ----- Temporary database locks -------------------------------------------
+
+
+def test_temporary_database_lock_does_not_disable_cache(tmp_path):
+    wrapper, embedder, cache = make_cached(tmp_path, timeout_seconds=0.05)
+    first = wrapper.embed_query("What is the refund policy?")
+    assert first == [0.1, 0.2, 0.3]
+
+    locker = sqlite3.connect(str(tmp_path / "cache.sqlite3"))
+    locker.execute("BEGIN EXCLUSIVE")
+    try:
+        # The locked read and write fall back to Gemini without disabling.
+        during_lock = wrapper.embed_query("What is the shipping time?")
+    finally:
+        locker.rollback()
+        locker.close()
+
+    assert during_lock == [0.1, 0.2, 0.3]
+    assert cache.disabled is False
+    assert len(embedder.calls) == 2
+
+    # Once the lock is gone, the next query is cached and reused.
+    after_lock = wrapper.embed_query("What is the shipping time?")
+    assert after_lock == [0.1, 0.2, 0.3]
+    assert len(embedder.calls) == 3
+    assert wrapper.embed_query("What is the shipping time?") == [0.1, 0.2, 0.3]
+    assert len(embedder.calls) == 3
+
+
+def test_temporary_lock_during_setup_recovers_later(tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    setup_cache = QueryEmbeddingCache(str(path), timeout_seconds=0.05)
+    key = setup_cache.build_key(
+        "What is the refund policy?", model=MODEL, dimension=DIMENSION
+    )
+    setup_cache.put(key, [0.1, 0.2, 0.3], model=MODEL, dimension=DIMENSION)
+
+    locker = sqlite3.connect(str(path))
+    locker.execute("BEGIN EXCLUSIVE")
+    try:
+        locked_cache = QueryEmbeddingCache(str(path), timeout_seconds=0.05)
+        assert locked_cache.disabled is False
+        assert locked_cache.get(key, model=MODEL, dimension=DIMENSION) is None
+    finally:
+        locker.rollback()
+        locker.close()
+
+    assert locked_cache.disabled is False
+    assert locked_cache.get(key, model=MODEL, dimension=DIMENSION) == [0.1, 0.2, 0.3]
+    new_key = locked_cache.build_key(
+        "New question?", model=MODEL, dimension=DIMENSION
+    )
+    assert locked_cache.put(
+        new_key, [0.4, 0.5, 0.6], model=MODEL, dimension=DIMENSION
+    ) is True
 
 
 # ----- Concurrency ---------------------------------------------------------

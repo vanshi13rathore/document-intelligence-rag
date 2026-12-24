@@ -11,7 +11,7 @@ import pytest
 
 from app.config import load_settings
 from app.evaluation import threshold_sweep
-from app.evaluation.retrieval_eval import EvalQuestion
+from app.evaluation.retrieval_eval import DEFAULT_DATASET_PATH, EvalQuestion
 from app.evaluation.threshold_sweep import (
     DEFAULT_THRESHOLDS,
     collect_and_evaluate,
@@ -46,9 +46,18 @@ class FakeStore:
         self.responses = responses
         self.calls: list[dict] = []
 
-    def query(self, vector, top_k, min_score=None):
-        self.calls.append({"vector": list(vector), "top_k": top_k, "min_score": min_score})
+    def query(self, vector, top_k, min_score=None, doc_id=None):
+        self.calls.append(
+            {
+                "vector": list(vector),
+                "top_k": top_k,
+                "min_score": min_score,
+                "doc_id": doc_id,
+            }
+        )
         results = list(self.responses.get(tuple(vector), []))
+        if doc_id is not None:
+            results = [c for c in results if c.doc_id == doc_id]
         if min_score is not None:
             results = [c for c in results if c.score >= min_score]
         return results[:top_k]
@@ -125,7 +134,15 @@ def test_candidates_are_retrieved_once_and_reused_for_all_thresholds():
     # One embedding call and one Pinecone query per question, not per threshold.
     assert embedder.questions == ["R1?", "R2?", "U1?", "U2?"]
     assert len(store.calls) == 4
-    assert all(call == {"vector": call["vector"], "top_k": 5, "min_score": None} for call in store.calls)
+    assert all(
+        call == {
+            "vector": call["vector"],
+            "top_k": 5,
+            "min_score": None,
+            "doc_id": None,
+        }
+        for call in store.calls
+    )
     assert len(collected) == 4
     assert report["thresholds"] == [0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80]
     assert len(report["results"]) == 10
@@ -319,7 +336,7 @@ def test_cli_sweep_writes_report_and_hides_document_text(tmp_path, monkeypatch, 
             assert create is False
             return False
 
-        def query(self, vector, top_k, min_score=None):
+        def query(self, vector, top_k, min_score=None, doc_id=None):
             return [make_chunk("c1", 0.70, page=1, text=SENTINEL_TEXT)][:top_k]
 
     monkeypatch.setattr(threshold_sweep, "load_settings", lambda: settings)
@@ -355,6 +372,31 @@ def test_cli_sweep_writes_report_and_hides_document_text(tmp_path, monkeypatch, 
     assert SENTINEL_TEXT not in logged
     assert "test-gemini-key" not in report_text
     assert "test-pinecone-key" not in report_text
+
+
+def test_run_threshold_sweep_keeps_batch_size_within_low_configured_rate(monkeypatch):
+    captured = {}
+
+    def fake_embedder_factory(**kwargs):
+        captured.update(kwargs)
+        return FakeEmbedder()
+
+    monkeypatch.setattr(threshold_sweep, "GeminiEmbedder", fake_embedder_factory)
+    settings = replace(
+        load_settings(env_file=None),
+        gemini_api_key="test-gemini-key",
+        pinecone_api_key="test-pinecone-key",
+        gemini_embed_texts_per_minute=9,
+        top_k=5,
+        min_similarity_score=0.35,
+    )
+    store = FakeStore({(0.1, 0.2, 0.3): [make_chunk("c1", 0.70, page=1, text="alpha")]})
+
+    report = run_threshold_sweep(settings, DEFAULT_DATASET_PATH, store=store)
+
+    assert captured["texts_per_minute"] == 9
+    assert captured["batch_size"] == 9
+    assert report["top_k"] == 5
 
 
 def test_run_threshold_sweep_uses_default_thresholds_and_settings(tmp_path):

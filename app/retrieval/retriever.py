@@ -15,7 +15,13 @@ class QueryEmbedder(Protocol):
 
 
 class VectorSearcher(Protocol):
-    def query(self, vector: list[float], top_k: int, min_score: float | None = None) -> list[RetrievedChunk]: ...
+    def query(
+        self,
+        vector: list[float],
+        top_k: int,
+        min_score: float | None = None,
+        doc_id: str | None = None,
+    ) -> list[RetrievedChunk]: ...
 
 
 class Retriever:
@@ -37,25 +43,44 @@ class Retriever:
         self.top_k = top_k
         self.min_score = min_score
 
-    def retrieve(self, question: str) -> list[RetrievedChunk]:
+    def retrieve(
+        self, question: str, doc_id: str | None = None
+    ) -> list[RetrievedChunk]:
         """Return up to ``top_k`` chunks with score >= ``min_score``.
 
-        Returns an empty list when nothing relevant is found.
+        When ``doc_id`` is set, only chunks from that document are fetched
+        from the vector store. Returns an empty list when nothing relevant
+        is found.
         """
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Question must not be empty.")
+        if doc_id is not None and not doc_id.strip():
+            raise ValueError("doc_id must not be empty.")
 
         vector = self.embedder.embed_query(question.strip())
-        # Ask the store for all top_k matches without filtering so the
+        # Ask the store for all top_k matches without score filtering so the
         # threshold decision and its diagnostic logs happen in one place.
-        candidates = list(
-            self.store.query(vector, top_k=self.top_k, min_score=None)
-        )
+        # The document scope is filtered inside the vector store.
+        if doc_id is not None:
+            candidates = list(
+                self.store.query(
+                    vector,
+                    top_k=self.top_k,
+                    min_score=None,
+                    doc_id=doc_id,
+                )
+            )
+        else:
+            candidates = list(
+                self.store.query(vector, top_k=self.top_k, min_score=None)
+            )
         logger.info(
-            "Retrieved %d candidate chunk(s) from Pinecone (top_k=%d, min_score=%s)",
+            "Retrieved %d candidate chunk(s) from Pinecone "
+            "(top_k=%d, min_score=%s, doc_id=%s)",
             len(candidates),
             self.top_k,
             self.min_score,
+            doc_id,
         )
 
         kept: list[RetrievedChunk] = []

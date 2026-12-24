@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import ConfigError, Settings, load_settings
-from app.embeddings.embedder import GeminiEmbedder
+from app.embeddings.embedder import GeminiEmbedder, batch_size_for_rate
 from app.evaluation.retrieval_eval import (
     DEFAULT_DATASET_PATH,
     EvalQuestion,
@@ -373,6 +373,7 @@ def run_threshold_sweep(
             api_key=settings.require_gemini(),
             model=settings.embedding_model,
             dimension=settings.embedding_dimension,
+            batch_size=batch_size_for_rate(settings.gemini_embed_texts_per_minute),
             texts_per_minute=settings.gemini_embed_texts_per_minute,
             max_retries=settings.gemini_embed_max_retries,
         )

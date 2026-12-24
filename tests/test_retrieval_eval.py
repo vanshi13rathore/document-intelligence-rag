@@ -48,9 +48,18 @@ class FakeStore:
         self.responses = responses
         self.calls: list[dict] = []
 
-    def query(self, vector, top_k, min_score=None):
-        self.calls.append({"vector": list(vector), "top_k": top_k, "min_score": min_score})
+    def query(self, vector, top_k, min_score=None, doc_id=None):
+        self.calls.append(
+            {
+                "vector": list(vector),
+                "top_k": top_k,
+                "min_score": min_score,
+                "doc_id": doc_id,
+            }
+        )
         results = list(self.responses.get(tuple(vector), []))
+        if doc_id is not None:
+            results = [c for c in results if c.doc_id == doc_id]
         if min_score is not None:
             results = [c for c in results if c.score >= min_score]
         return results[:top_k]
@@ -74,6 +83,7 @@ def make_question(
     terms: tuple[str, ...] = (),
     pages: tuple[int, ...] = (),
     question: str | None = None,
+    source_doc_id: str | None = None,
 ) -> EvalQuestion:
     return EvalQuestion(
         id=qid,
@@ -82,12 +92,18 @@ def make_question(
         expected_answer="Expected answer." if category == "relevant" else None,
         evidence_terms=terms,
         expected_pages=pages,
+        source_doc_id=source_doc_id,
     )
 
 
 def test_default_dataset_has_required_groups_and_labels():
     questions = load_dataset(DEFAULT_DATASET_PATH)
 
+    assert all(
+        question.source_doc_id
+        == "7411267b7e20b7681c61cdc0360942b53a649d895d1e2edf6f4e5669fcb339f5"
+        for question in questions
+    )
     assert len(questions) >= 10
     relevant = [q for q in questions if q.category == "relevant"]
     unrelated = [q for q in questions if q.category == "unrelated"]
@@ -133,6 +149,15 @@ def test_default_dataset_evidence_terms_exist_in_sample_pdf_chunks():
         )
 
 
+def test_load_dataset_validates_source_doc_id(tmp_path):
+    path = tmp_path / "bad_source.json"
+    path.write_text(
+        json.dumps({"source_doc_id": "   ", "questions": []}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="source_doc_id"):
+        load_dataset(path)
+
+
 def test_load_dataset_rejects_too_few_or_invalid_questions(tmp_path):
     path = tmp_path / "small.json"
     path.write_text(json.dumps({"questions": []}), encoding="utf-8")
@@ -175,7 +200,9 @@ def test_evaluate_question_records_ids_scores_relevance_and_answer_presence():
     result = report["results"][0]
 
     # The store is queried without a threshold and with top_k=5.
-    assert store.calls == [{"vector": [1.0, 0.0], "top_k": 5, "min_score": None}]
+    assert store.calls == [
+        {"vector": [1.0, 0.0], "top_k": 5, "min_score": None, "doc_id": None}
+    ]
     assert result["retrieved_chunk_ids"] == ["c1", "c2", "c3", "c4", "c5"]
     assert result["similarity_scores"] == [0.80, 0.40, 0.35, 0.34, 0.20]
     assert result["context_chunk_ids"] == ["c1", "c2", "c3"]
@@ -192,6 +219,54 @@ def test_evaluate_question_records_ids_scores_relevance_and_answer_presence():
     assert result["relevant_in_context"] is True
     assert result["expected_answer_in_context"] is True
     assert result["false_positive"] is False
+
+
+def test_evaluation_scopes_query_to_source_document_and_ignores_other_documents():
+    question = make_question(
+        "r1",
+        "relevant",
+        terms=("alpha",),
+        pages=(1,),
+        question="Q1?",
+        source_doc_id=DOC_ID,
+    )
+    other_doc_chunk = RetrievedChunk(
+        chunk_id="other-doc-chunk",
+        doc_id="9" * 64,
+        filename="other.pdf",
+        page=1,
+        chunk_index=0,
+        text="alpha",
+        score=0.95,
+    )
+    good_chunk = make_chunk("good", 0.80, page=1, text="alpha")
+    embedder = FakeEmbedder({"Q1?": [1.0]})
+    store = FakeStore({(1.0,): [other_doc_chunk, good_chunk]})
+
+    report = evaluate_retrieval([question], embedder, store, top_k=5, min_score=0.35)
+    result = report["results"][0]
+
+    assert store.calls[0]["doc_id"] == DOC_ID
+    assert result["retrieved_chunk_ids"] == ["good"]
+    assert result["relevant_retrieved"] is True
+
+    class LeakyStore(FakeStore):
+        def query(self, vector, top_k, min_score=None, doc_id=None):
+            self.calls.append(
+                {"vector": list(vector), "top_k": top_k, "min_score": min_score, "doc_id": doc_id}
+            )
+            return [other_doc_chunk, good_chunk][:top_k]
+
+    leaky = LeakyStore({})
+    leaky_report = evaluate_retrieval(
+        [question], embedder, leaky, top_k=5, min_score=0.35
+    )
+    leaky_result = leaky_report["results"][0]
+    by_id = {
+        item["chunk_id"]: item for item in leaky_result["retrieved"]
+    }
+    assert by_id["other-doc-chunk"]["relevant"] is False
+    assert by_id["good"]["relevant"] is True
 
 
 def test_evaluate_retrieval_calculates_group_metrics_and_false_positive_rate():
@@ -356,7 +431,7 @@ def test_cli_writes_report_and_never_exposes_document_text(tmp_path, monkeypatch
             self.ready_called = True
             return False
 
-        def query(self, vector, top_k, min_score=None):
+        def query(self, vector, top_k, min_score=None, doc_id=None):
             # Same fake response for every query. The text must stay hidden.
             return [
                 make_chunk("c1", 0.70, page=1, text=SENTINEL_TEXT),
@@ -387,6 +462,30 @@ def test_cli_writes_report_and_never_exposes_document_text(tmp_path, monkeypatch
     assert SENTINEL_TEXT not in logged
     assert "test-gemini-key" not in report_text
     assert "test-pinecone-key" not in report_text
+
+
+def test_run_evaluation_keeps_batch_size_within_low_configured_rate(monkeypatch):
+    captured = {}
+
+    def fake_embedder_factory(**kwargs):
+        captured.update(kwargs)
+        return FakeEmbedder()
+
+    monkeypatch.setattr(retrieval_eval, "GeminiEmbedder", fake_embedder_factory)
+    settings = replace(
+        load_settings(env_file=None),
+        gemini_api_key="test-gemini-key",
+        pinecone_api_key="test-pinecone-key",
+        gemini_embed_texts_per_minute=12,
+        top_k=5,
+        min_similarity_score=0.35,
+    )
+
+    report = run_evaluation(settings, DEFAULT_DATASET_PATH, store=FakeStore({}))
+
+    assert captured["texts_per_minute"] == 12
+    assert captured["batch_size"] == 12
+    assert report["summary"]["top_k"] == 5
 
 
 def test_run_evaluation_uses_production_settings_by_default():

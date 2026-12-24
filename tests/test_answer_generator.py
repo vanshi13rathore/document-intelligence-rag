@@ -10,6 +10,7 @@ from google.genai import errors as genai_errors
 from app.generation.answer_generator import (
     NO_ANSWER_TEXT,
     SYSTEM_INSTRUCTION,
+    TRUNCATION_NOTE,
     AnswerGenerationError,
     AnswerGenerator,
     build_context_prompt,
@@ -61,6 +62,41 @@ class FakeClient:
 API_ERROR_429 = genai_errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED", "status": "RESOURCE_EXHAUSTED"}})
 API_ERROR_400 = genai_errors.APIError(400, {"error": {"message": "API key not valid", "status": "INVALID_ARGUMENT"}})
 API_ERROR_500 = genai_errors.APIError(500, {"error": {"message": "internal error", "status": "INTERNAL"}})
+API_ERROR_429_RETRY_37S = genai_errors.APIError(
+    429,
+    {
+        "error": {
+            "code": 429,
+            "message": "Resource exhausted. Please retry in 37s.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "37s",
+                }
+            ],
+        }
+    },
+)
+API_ERROR_429_DAILY_19H = genai_errors.APIError(
+    429,
+    {
+        "error": {
+            "code": 429,
+            "message": (
+                "Resource exhausted. Quota exceeded for metric: generate requests per day. "
+                "Please retry in 19h21m."
+            ),
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "70649s",
+                }
+            ],
+        }
+    },
+)
 
 
 def make_chunk(chunk_id="c1", filename="handbook.pdf", page=2, text="Refunds are available within 30 days."):
@@ -176,6 +212,126 @@ def test_does_not_retry_bad_request():
     assert len(models.calls) == 1
 
 
+def test_answer_retry_waits_for_gemini_retry_delay(monkeypatch):
+    class FlakyModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, *, model, contents, config):
+            self.calls += 1
+            if self.calls == 1:
+                raise API_ERROR_429_RETRY_37S
+            return SimpleNamespace(text="Answer [handbook.pdf, page 2].")
+
+    models = FlakyModels()
+    sleeps = []
+    monkeypatch.setattr(
+        "app.generation.answer_generator.time.sleep", sleeps.append
+    )
+    generator = make_generator(
+        FakeClient(models), max_retries=2, retry_delay_margin=0.25
+    )
+
+    answer = generator.generate("question", [make_chunk()])
+
+    assert answer.text == "Answer [handbook.pdf, page 2]."
+    assert models.calls == 2
+    assert sleeps == [37.25]
+
+
+def test_answer_daily_quota_long_wait_fails_immediately(monkeypatch):
+    models = FakeModels(error=API_ERROR_429_DAILY_19H)
+    sleeps = []
+    monkeypatch.setattr(
+        "app.generation.answer_generator.time.sleep", sleeps.append
+    )
+    generator = make_generator(FakeClient(models), max_retries=3)
+
+    with pytest.raises(AnswerGenerationError) as info:
+        generator.generate("question", [make_chunk()])
+
+    message = str(info.value)
+    assert len(models.calls) == 1
+    assert sleeps == []
+    assert "19.6 hours" in message
+    assert "quota" in message.lower()
+    assert "rate limit or service is busy" not in message
+
+
+def test_answer_retry_wait_over_limit_fails_immediately(monkeypatch):
+    models = FakeModels(error=API_ERROR_429_RETRY_37S)
+    sleeps = []
+    monkeypatch.setattr(
+        "app.generation.answer_generator.time.sleep", sleeps.append
+    )
+    generator = make_generator(
+        FakeClient(models), max_retries=2, max_retry_wait_seconds=10
+    )
+
+    with pytest.raises(AnswerGenerationError, match="37"):
+        generator.generate("question", [make_chunk()])
+    assert len(models.calls) == 1
+    assert sleeps == []
+
+
+def test_answer_stream_daily_quota_long_wait_fails_immediately(monkeypatch):
+    models = FakeStreamModels(streams=[API_ERROR_429_DAILY_19H])
+    sleeps = []
+    monkeypatch.setattr(
+        "app.generation.answer_generator.time.sleep", sleeps.append
+    )
+    generator = make_generator(FakeClient(models), max_retries=3)
+
+    with pytest.raises(AnswerGenerationError, match="19.6 hours"):
+        list(generator.stream("question", [make_chunk()]))
+
+    assert len(models.calls) == 1
+    assert sleeps == []
+
+
+def test_generate_refusal_clears_sources_and_marks_unsupported():
+    models = FakeModels(
+        replies=[
+            "I could not find this in the uploaded documents. "
+            "The excerpts cover a different topic."
+        ]
+    )
+    generator = make_generator(FakeClient(models))
+
+    answer = generator.generate("question", [make_chunk(page=2)])
+
+    assert answer.text.startswith("I could not find this in the uploaded documents.")
+    assert answer.sources == []
+    assert answer.used_context is False
+
+
+def test_generate_not_enough_information_refusal_clears_sources():
+    models = FakeModels(
+        replies=[
+            "The uploaded documents do not contain enough information to answer that."
+        ]
+    )
+    generator = make_generator(FakeClient(models))
+
+    answer = generator.generate("question", [make_chunk(page=2)])
+
+    assert answer.sources == []
+    assert answer.used_context is False
+
+
+def test_stream_refusal_clears_sources():
+    models = FakeStreamModels(
+        streams=[["I could not find this in the uploaded documents."]]
+    )
+    generator = make_generator(FakeClient(models))
+
+    chunks, answer = collect_stream(generator.stream("question", [make_chunk()]))
+
+    assert chunks == ["I could not find this in the uploaded documents."]
+    assert answer.sources == []
+    assert answer.used_context is False
+
+
 def test_empty_response_raises():
     generator = make_generator(FakeClient(FakeModels(replies=["   "])))
 
@@ -198,6 +354,29 @@ def test_system_instruction_requires_missing_info_statement_and_supplied_labels(
     assert "do not contain enough information" in SYSTEM_INSTRUCTION
     assert "Never cite a file, page number, or Source number that is not listed" in SYSTEM_INSTRUCTION
     assert "Do not skip steps" in SYSTEM_INSTRUCTION
+
+
+def test_system_instruction_requests_structured_broad_summaries_and_concise_facts():
+    assert "broad questions" in SYSTEM_INSTRUCTION
+    assert "Markdown headings" in SYSTEM_INSTRUCTION
+    assert "bullet points" in SYSTEM_INSTRUCTION
+    assert "Do not give only a few short bullets" in SYSTEM_INSTRUCTION
+    assert "simple factual questions" in SYSTEM_INSTRUCTION
+    assert "document names and page-level citations" in SYSTEM_INSTRUCTION
+
+
+def test_build_context_prompt_keeps_every_chunk_and_its_full_text():
+    chunks = [
+        make_chunk("c1", page=1, text="A" * 1500),
+        make_chunk("c2", "other.pdf", 4, text="B" * 1500),
+    ]
+
+    prompt = build_context_prompt("What are the key points?", chunks)
+
+    assert "A" * 1500 in prompt
+    assert "B" * 1500 in prompt
+    assert "[Source 1: handbook.pdf, page 1]" in prompt
+    assert "[Source 2: other.pdf, page 4]" in prompt
 
 
 def test_invalid_page_citation_is_removed_from_answer():
@@ -395,3 +574,68 @@ def test_stream_rejects_empty_question():
 
     with pytest.raises(ValueError, match="must not be empty"):
         generator.stream("  ", [make_chunk()])
+
+
+def test_generate_notes_when_output_limit_is_reached():
+    models = FakeModels()
+    original_generate = models.generate_content
+
+    def limited_generate(*, model, contents, config):
+        response = original_generate(model=model, contents=contents, config=config)
+        response.candidates = [SimpleNamespace(finish_reason="MAX_TOKENS")]
+        return response
+
+    models.generate_content = limited_generate
+    generator = make_generator(FakeClient(models))
+
+    answer = generator.generate("question", [make_chunk(page=2)])
+
+    assert answer.text.startswith("Grounded answer [handbook.pdf, page 2].")
+    assert TRUNCATION_NOTE in answer.text
+
+
+def test_generate_has_no_truncation_note_for_normal_finish():
+    models = FakeModels()
+    original_generate = models.generate_content
+
+    def stopped_generate(*, model, contents, config):
+        response = original_generate(model=model, contents=contents, config=config)
+        response.candidates = [SimpleNamespace(finish_reason="STOP")]
+        return response
+
+    models.generate_content = stopped_generate
+    generator = make_generator(FakeClient(models))
+
+    answer = generator.generate("question", [make_chunk(page=2)])
+
+    assert TRUNCATION_NOTE not in answer.text
+
+
+def test_stream_notes_when_output_limit_is_reached():
+    class LimitedStreamModels:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content_stream(self, *, model, contents, config):
+            self.calls.append({"model": model, "contents": contents, "config": config})
+            return iter(
+                [
+                    SimpleNamespace(
+                        text="Partial answer [handbook.pdf, page 2].",
+                        candidates=[SimpleNamespace(finish_reason=None)],
+                    ),
+                    SimpleNamespace(
+                        text="",
+                        candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                    ),
+                ]
+            )
+
+    models = LimitedStreamModels()
+    generator = make_generator(FakeClient(models))
+
+    chunks, answer = collect_stream(generator.stream("question", [make_chunk(page=2)]))
+
+    assert chunks == ["Partial answer [handbook.pdf, page 2]."]
+    assert answer.text.startswith("Partial answer [handbook.pdf, page 2].")
+    assert TRUNCATION_NOTE in answer.text

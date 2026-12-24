@@ -7,7 +7,7 @@ loaded from a local ``.env`` file by python-dotenv.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 from dotenv import load_dotenv
@@ -49,7 +49,7 @@ class Settings:
     """All runtime settings for the RAG system."""
 
     # Gemini
-    gemini_api_key: str
+    gemini_api_key: str = field(repr=False)
     chat_model: str
     embedding_model: str
     embedding_dimension: int
@@ -58,7 +58,7 @@ class Settings:
     embedding_cache_path: str
 
     # Pinecone
-    pinecone_api_key: str
+    pinecone_api_key: str = field(repr=False)
     pinecone_index_name: str
     pinecone_cloud: str
     pinecone_region: str

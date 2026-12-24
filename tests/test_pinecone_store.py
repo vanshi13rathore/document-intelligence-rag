@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from pinecone import DenseVectorField, IndexModel, IndexSchema, IndexStatus
 from pinecone.errors import ApiError, NotFoundError
 
 from app.models import Chunk
@@ -24,20 +25,39 @@ class FakeIndex:
         self.stored = dict(index_id_map or {})  # id -> metadata
         self.matches = []
         self.fail_with = None
+        self.upsert_response = None
 
     def upsert(self, *, vectors, namespace, batch_size=None, show_progress=None):
         if self.fail_with:
             raise self.fail_with
         self.upserts.append({"vectors": vectors, "namespace": namespace, "batch_size": batch_size})
+        if self.upsert_response is not None:
+            return self.upsert_response
         for vector in vectors:
             self.stored[vector["id"]] = vector["metadata"]
         return SimpleNamespace(upserted_count=len(vectors))
 
-    def query(self, *, vector, top_k, namespace, include_metadata):
-        self.queries.append({"vector": vector, "top_k": top_k, "namespace": namespace, "include_metadata": include_metadata})
+    def query(self, *, vector, top_k, namespace, include_metadata, filter=None):
+        self.queries.append(
+            {
+                "vector": vector,
+                "top_k": top_k,
+                "namespace": namespace,
+                "include_metadata": include_metadata,
+                "filter": filter,
+            }
+        )
         if self.fail_with:
             raise self.fail_with
-        return SimpleNamespace(matches=self.matches[:top_k])
+        matches = self.matches
+        if filter is not None:
+            wanted_doc = filter["doc_id"]["$eq"]
+            matches = [
+                match
+                for match in matches
+                if (getattr(match, "metadata", {}) or {}).get("doc_id") == wanted_doc
+            ]
+        return SimpleNamespace(matches=matches[:top_k])
 
     def list(self, *, prefix=None, namespace=None):
         ids = [i for i in self.stored if prefix is None or i.startswith(prefix)]
@@ -71,7 +91,10 @@ class FakeIndexes:
     def describe(self, name):
         if not self.existing or name not in self.existing:
             raise NotFoundError("not found", 404, None)
-        return SimpleNamespace(**self.existing[name])
+        info = self.existing[name]
+        if isinstance(info, dict):
+            return SimpleNamespace(**info)
+        return info
 
     def create(self, *, name, schema, deployment):
         self.created.append({"name": name, "schema": schema, "deployment": deployment})
@@ -176,6 +199,81 @@ def test_ensure_ready_rejects_metric_mismatch():
         make_store(client).ensure_ready()
 
 
+def real_index_model(*, dimension=3, metric="cosine", schema=None):
+    if schema is None:
+        schema = IndexSchema(
+            fields={
+                "embedding": DenseVectorField(
+                    dimension=dimension,
+                    metric=metric,
+                )
+            }
+        )
+    return IndexModel(
+        name="docs",
+        status=IndexStatus(ready=True, state="Ready"),
+        schema=schema,
+        deployment=None,
+        deletion_protection="disabled",
+    )
+
+
+def test_ensure_ready_accepts_real_pinecone_index_model():
+    client = FakePinecone(
+        indexes=FakeIndexes({"docs": real_index_model(dimension=3, metric="cosine")})
+    )
+
+    assert make_store(client).ensure_ready() is False
+
+
+def test_ensure_ready_reads_real_schema_without_top_level_dimension():
+    schema = IndexSchema(
+        fields={"embedding": DenseVectorField(dimension=768, metric="cosine")}
+    )
+    info = SimpleNamespace(
+        name="docs",
+        status=IndexStatus(ready=True, state="Ready"),
+        schema=schema,
+    )
+    client = FakePinecone(indexes=FakeIndexes({"docs": info}))
+
+    with pytest.raises(IndexConfigError, match="dimension 768"):
+        make_store(client).ensure_ready(create=True)
+
+
+def test_ensure_ready_rejects_real_schema_dimension_mismatch():
+    client = FakePinecone(
+        indexes=FakeIndexes({"docs": real_index_model(dimension=768, metric="cosine")})
+    )
+
+    with pytest.raises(IndexConfigError, match="dimension 768"):
+        make_store(client).ensure_ready(create=True)
+
+
+def test_ensure_ready_rejects_real_schema_metric_mismatch():
+    client = FakePinecone(
+        indexes=FakeIndexes({"docs": real_index_model(dimension=3, metric="euclidean")})
+    )
+
+    with pytest.raises(IndexConfigError, match="metric"):
+        make_store(client).ensure_ready(create=True)
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        real_index_model(schema=IndexSchema(fields={})),
+        SimpleNamespace(name="docs", status={"ready": True}),
+        SimpleNamespace(name="docs", status={"ready": True}, schema=None),
+    ],
+)
+def test_ensure_ready_rejects_missing_index_schema_information(info):
+    client = FakePinecone(indexes=FakeIndexes({"docs": info}))
+
+    with pytest.raises(IndexConfigError, match="schema"):
+        make_store(client).ensure_ready(create=True)
+
+
 def test_upsert_stores_ids_metadata_and_namespace():
     fake_index = FakeIndex()
     store = make_store(FakePinecone(fake_index))
@@ -214,6 +312,49 @@ def test_upsert_empty_is_noop():
 
     assert store.upsert_chunks([], []) == 0
     assert fake_index.upserts == []
+
+
+def test_upsert_reports_partial_batch_failure_from_response():
+    fake_index = FakeIndex()
+    fake_index.upsert_response = SimpleNamespace(
+        upserted_count=1,
+        has_errors=True,
+        failed_item_count=1,
+        errors=[SimpleNamespace(error_message="batch timed out")],
+    )
+    store = make_store(FakePinecone(fake_index))
+    chunks = [make_chunk(0), make_chunk(1)]
+
+    with pytest.raises(VectorStoreError, match=r"stored 1 of 2 chunks \(1 failed\)") as info:
+        store.upsert_chunks(chunks, [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+
+    assert info.value.stored_count == 1
+    assert info.value.failed_count == 1
+    assert "batch timed out" in str(info.value)
+
+
+def test_upsert_reports_short_upserted_count_even_without_error_flag():
+    fake_index = FakeIndex()
+    fake_index.upsert_response = SimpleNamespace(upserted_count=0, has_errors=False)
+    store = make_store(FakePinecone(fake_index))
+
+    with pytest.raises(VectorStoreError, match=r"stored 0 of 1 chunks \(1 failed\)") as info:
+        store.upsert_chunks([make_chunk(0)], [[0.1, 0.2, 0.3]])
+
+    assert info.value.stored_count == 0
+    assert info.value.failed_count == 1
+
+
+def test_upsert_returns_accepted_count_from_response():
+    fake_index = FakeIndex()
+    fake_index.upsert_response = SimpleNamespace(upserted_count=2, has_errors=False)
+    store = make_store(FakePinecone(fake_index))
+
+    count = store.upsert_chunks(
+        [make_chunk(0), make_chunk(1)], [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    )
+
+    assert count == 2
 
 
 def test_query_maps_matches_and_filters_by_score():
@@ -260,6 +401,42 @@ def test_query_skips_matches_without_text_and_validates_vector():
     assert store.query([0.1, 0.2, 0.3], top_k=3) == []
     with pytest.raises(ValueError, match="expected 3"):
         store.query([0.1], top_k=3)
+
+
+def test_query_with_doc_id_filters_inside_pinecone_and_drops_other_documents():
+    fake_index = FakeIndex()
+    fake_index.matches = [
+        SimpleNamespace(
+            id="a1",
+            score=0.9,
+            metadata={
+                "doc_id": "a" * 64,
+                "filename": "alpha.pdf",
+                "page": 1,
+                "chunk_index": 0,
+                "text": "alpha text",
+            },
+        ),
+        SimpleNamespace(
+            id="b1",
+            score=0.95,
+            metadata={
+                "doc_id": "b" * 64,
+                "filename": "beta.pdf",
+                "page": 1,
+                "chunk_index": 0,
+                "text": "beta text",
+            },
+        ),
+    ]
+    store = make_store(FakePinecone(fake_index))
+
+    results = store.query([0.1, 0.2, 0.3], top_k=5, doc_id="a" * 64)
+
+    assert fake_index.queries[-1]["filter"] == {"doc_id": {"$eq": "a" * 64}}
+    assert [chunk.filename for chunk in results] == ["alpha.pdf"]
+    with pytest.raises(ValueError, match="doc_id must not be empty"):
+        store.query([0.1, 0.2, 0.3], top_k=5, doc_id="  ")
 
 
 def test_delete_document_deletes_only_that_document_in_namespace():
@@ -318,6 +495,39 @@ def test_delete_chunk_ids_wraps_pinecone_errors():
 
     with pytest.raises(VectorStoreError, match="Cannot delete 1 chunks"):
         store.delete_chunk_ids(["aaaaaaaaaaaaaaaa-p0001-c0000"])
+
+
+def test_document_filename_reads_metadata_and_handles_missing_documents():
+    fake_index = FakeIndex()
+    fake_index.stored = {
+        "aaaaaaaaaaaaaaaa-p0001-c0000": {"doc_id": "a" * 64, "filename": "alpha.pdf"},
+        "bbbbbbbbbbbbbbbb-p0001-c0000": {"doc_id": "b" * 64, "filename": "beta.pdf"},
+    }
+    store = make_store(FakePinecone(fake_index))
+
+    assert store.document_filename("a" * 64) == "alpha.pdf"
+    assert (
+        store.document_filename("a" * 64, ["aaaaaaaaaaaaaaaa-p0001-c0000"])
+        == "alpha.pdf"
+    )
+    assert store.document_filename("c" * 64) is None
+    with pytest.raises(ValueError, match="doc_id must not be empty"):
+        store.document_filename("")
+
+
+def test_document_filenames_reads_all_chunk_metadata_in_batches():
+    fake_index = FakeIndex()
+    fake_index.stored = {
+        "aaaaaaaaaaaaaaaa-p0001-c0000": {"doc_id": "a" * 64, "filename": "old.pdf"},
+        "aaaaaaaaaaaaaaaa-p0001-c0001": {"doc_id": "a" * 64, "filename": "new.pdf"},
+        "bbbbbbbbbbbbbbbb-p0001-c0000": {"doc_id": "b" * 64, "filename": "beta.pdf"},
+    }
+    store = make_store(FakePinecone(fake_index))
+
+    assert store.document_filenames("a" * 64) == {"old.pdf", "new.pdf"}
+    assert store.document_filenames("c" * 64) == set()
+    with pytest.raises(ValueError, match="doc_id must not be empty"):
+        store.document_filenames("")
 
 
 def test_list_documents_groups_chunks_and_reads_filenames():

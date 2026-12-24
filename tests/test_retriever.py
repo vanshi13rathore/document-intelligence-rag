@@ -29,8 +29,10 @@ class FakeStore:
         self.error = error
         self.calls = []
 
-    def query(self, vector, top_k, min_score=None):
-        self.calls.append({"vector": vector, "top_k": top_k, "min_score": min_score})
+    def query(self, vector, top_k, min_score=None, doc_id=None):
+        self.calls.append(
+            {"vector": vector, "top_k": top_k, "min_score": min_score, "doc_id": doc_id}
+        )
         if self.error:
             raise self.error
         return self.results
@@ -58,7 +60,22 @@ def test_retrieves_with_query_embedding_and_settings():
 
     assert results == [chunk]
     assert embedder.questions == ["What is the refund policy?"]
-    assert store.calls == [{"vector": [0.5, 0.6, 0.7], "top_k": 4, "min_score": None}]
+    assert store.calls == [
+        {"vector": [0.5, 0.6, 0.7], "top_k": 4, "min_score": None, "doc_id": None}
+    ]
+
+
+def test_retrieve_passes_document_scope_to_store():
+    chunk = make_chunk("c1")
+    store = FakeStore(results=[chunk])
+    retriever = Retriever(FakeEmbedder(), store, top_k=4, min_score=0.4)
+
+    results = retriever.retrieve("What is the refund policy?", doc_id="b" * 64)
+
+    assert results == [chunk]
+    assert store.calls[0]["doc_id"] == "b" * 64
+    with pytest.raises(ValueError, match="doc_id must not be empty"):
+        retriever.retrieve("question", doc_id="  ")
 
 
 def test_empty_results_are_returned_as_empty_list():

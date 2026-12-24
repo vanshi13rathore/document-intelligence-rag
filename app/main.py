@@ -64,6 +64,20 @@ def cmd_ingest(settings: Settings, args: argparse.Namespace) -> int:
     for file_path in args.files:
         path = Path(file_path)
         try:
+            size = path.stat().st_size
+        except OSError as exc:
+            print(f"ERROR: cannot read '{path}': {exc}", file=sys.stderr)
+            failed = True
+            continue
+        if size > settings.max_file_size_bytes:
+            print(
+                f"ERROR: '{path.name}' is larger than the limit of "
+                f"{settings.max_file_size_mb} MB.",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+        try:
             data = path.read_bytes()
         except OSError as exc:
             print(f"ERROR: cannot read '{path}': {exc}", file=sys.stderr)

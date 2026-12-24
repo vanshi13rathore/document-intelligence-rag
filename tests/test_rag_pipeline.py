@@ -9,7 +9,13 @@ import pytest
 from app.config import load_settings
 from app.embeddings.embedder import EmbeddingError
 from app.generation.answer_generator import AnswerGenerationError, NO_ANSWER_TEXT
-from app.models import Answer, ChatTurn, RetrievedChunk, SourceReference
+from app.models import (
+    Answer,
+    ChatTurn,
+    IndexedDocument,
+    RetrievedChunk,
+    SourceReference,
+)
 from app.retrieval.retriever import Retriever
 from app.services.rag_pipeline import IngestError, RagPipeline
 from app.vector_store.pinecone_store import VectorStoreError
@@ -64,6 +70,28 @@ class FakeStore:
     def document_chunk_count(self, doc_id):
         return len(self.list_chunk_ids(doc_id))
 
+    def document_filename(self, doc_id, chunk_ids=None):
+        ids = (
+            [chunk_id for chunk_id in chunk_ids if chunk_id in self.stored]
+            if chunk_ids is not None
+            else [key for key, meta in self.stored.items() if meta["doc_id"] == doc_id]
+        )
+        if not ids:
+            return None
+        return self.stored[sorted(ids)[0]].get("filename")
+
+    def document_filenames(self, doc_id, chunk_ids=None):
+        ids = (
+            [chunk_id for chunk_id in chunk_ids if chunk_id in self.stored]
+            if chunk_ids is not None
+            else [key for key, meta in self.stored.items() if meta["doc_id"] == doc_id]
+        )
+        return {
+            self.stored[chunk_id]["filename"]
+            for chunk_id in ids
+            if self.stored[chunk_id].get("filename")
+        }
+
     def delete_chunk_ids(self, chunk_ids):
         removed = 0
         for chunk_id in chunk_ids:
@@ -102,8 +130,15 @@ class FakeStore:
             }
         return len(chunks)
 
-    def query(self, vector, top_k, min_score=None):
-        self.queries.append({"vector": vector, "top_k": top_k, "min_score": min_score})
+    def query(self, vector, top_k, min_score=None, doc_id=None):
+        self.queries.append(
+            {
+                "vector": vector,
+                "top_k": top_k,
+                "min_score": min_score,
+                "doc_id": doc_id,
+            }
+        )
         results = [
             RetrievedChunk(
                 chunk_id=key,
@@ -115,11 +150,23 @@ class FakeStore:
                 score=0.8,
             )
             for key, meta in self.stored.items()
+            if doc_id is None or meta["doc_id"] == doc_id
         ]
         return results[:top_k]
 
     def list_documents(self):
-        return []
+        groups = {}
+        for key, meta in self.stored.items():
+            groups.setdefault(meta["doc_id"], []).append(meta)
+        return [
+            IndexedDocument(
+                doc_id=doc_id,
+                filename=metas[0]["filename"],
+                chunk_count=len(metas),
+                pages=sorted({meta["page"] for meta in metas}),
+            )
+            for doc_id, metas in sorted(groups.items())
+        ]
 
 
 class FakeGenerator:
@@ -158,21 +205,42 @@ class FakeStreamingGenerator(FakeGenerator):
         return iterator()
 
 
-def make_pipeline(store=None, embedder=None, generator=None):
-    settings = replace(
-        load_settings(env_file=None),
-        chunk_size=200,
-        chunk_overlap=40,
-        top_k=3,
-        min_similarity_score=0.4,
-        history_max_turns=4,
-        max_file_size_mb=1,
-    )
+def make_pipeline(
+    store=None,
+    embedder=None,
+    generator=None,
+    *,
+    verify_attempts=6,
+    verify_base_delay=1.0,
+    verify_max_delay=8.0,
+    sleep_fn=None,
+    **settings_overrides,
+):
+    settings_values = {
+        "chunk_size": 200,
+        "chunk_overlap": 40,
+        "top_k": 3,
+        "min_similarity_score": 0.4,
+        "history_max_turns": 4,
+        "max_file_size_mb": 1,
+    }
+    settings_values.update(settings_overrides)
+    settings = replace(load_settings(env_file=None), **settings_values)
     store = store or FakeStore()
     embedder = embedder or FakeEmbedder()
     generator = generator or FakeGenerator()
     retriever = Retriever(embedder, store, top_k=settings.top_k, min_score=settings.min_similarity_score)
-    pipeline = RagPipeline(settings, embedder, store, retriever, generator)
+    pipeline = RagPipeline(
+        settings,
+        embedder,
+        store,
+        retriever,
+        generator,
+        verify_attempts=verify_attempts,
+        verify_base_delay=verify_base_delay,
+        verify_max_delay=verify_max_delay,
+        sleep_fn=sleep_fn or (lambda seconds: None),
+    )
     return pipeline, store, embedder, generator
 
 
@@ -263,7 +331,10 @@ def test_vector_store_failure_is_not_hidden_and_reports_progress():
 
     with pytest.raises(
         IngestError,
-        match=r"Indexing failed.*pinecone down.*1 of 2 chunks are stored.*Upload the same file again",
+        match=(
+            r"Indexing failed.*pinecone down.*1 of 2 chunks are stored; 1 chunks failed.*"
+            r"Index this file again"
+        ),
     ):
         pipeline.ingest_pdf(data, "doc.pdf")
     assert len(store.stored) == 1
@@ -277,7 +348,10 @@ def test_partial_embedding_failure_resumes_without_reembedding_stored_batches():
 
     with pytest.raises(
         IngestError,
-        match=r"Could not create embeddings.*1 of 3 chunks are stored.*Upload the same file again",
+        match=(
+            r"Could not create embeddings.*1 of 3 chunks are stored; 2 chunks failed.*"
+            r"Index this file again"
+        ),
     ):
         pipeline.ingest_pdf(data, "doc.pdf")
     assert len(store.stored) == 1
@@ -308,7 +382,7 @@ def test_partial_upsert_failure_resumes_without_reembedding_or_reupserting():
 
     with pytest.raises(
         IngestError,
-        match=r"Indexing failed.*pinecone timeout.*1 of 3 chunks are stored",
+        match=r"Indexing failed.*pinecone timeout.*1 of 3 chunks are stored; 2 chunks failed",
     ):
         pipeline.ingest_pdf(data, "doc.pdf")
     assert len(store.stored) == 1
@@ -354,11 +428,250 @@ def test_final_verification_fails_when_a_chunk_is_missing():
             return ids
 
     store = LossyStore()
-    pipeline, _, _, _ = make_pipeline(store=store)
+    sleeps = []
+    pipeline, _, _, _ = make_pipeline(store=store, sleep_fn=sleeps.append)
     data = make_pdf_bytes(["First page text.", "Second page text."])
 
-    with pytest.raises(IngestError, match=r"missing 1 of 2 chunks.*1 of 2 chunks are stored"):
+    with pytest.raises(
+        IngestError,
+        match=(
+            r"missing 1 of 2 chunks.*after 6 verification attempts.*"
+            r"1 of 2 chunks are stored and verified; 1 chunks failed verification"
+        ),
+    ) as info:
         pipeline.ingest_pdf(data, "doc.pdf")
+    assert "Upload the same file again" not in str(info.value)
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+def test_delayed_pinecone_visibility_succeeds_after_bounded_retries():
+    class DelayedVisibilityStore(FakeStore):
+        def __init__(self, hidden_checks=2):
+            super().__init__()
+            self.hidden_checks = hidden_checks
+            self.verification_checks = 0
+
+        def list_chunk_ids(self, doc_id):
+            ids = super().list_chunk_ids(doc_id)
+            if self.upsert_calls:
+                self.verification_checks += 1
+                if self.verification_checks <= self.hidden_checks:
+                    return set()
+            return ids
+
+    store = DelayedVisibilityStore(hidden_checks=2)
+    sleeps = []
+    pipeline, _, embedder, _ = make_pipeline(store=store, sleep_fn=sleeps.append)
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+
+    result = pipeline.ingest_pdf(data, "doc.pdf")
+
+    assert result.chunk_count == 2
+    assert result.reused_chunks == 0
+    assert len(store.stored) == 2
+    # One upsert only: retries check visibility and never duplicate vectors.
+    assert store.upsert_calls == 1
+    assert store.verification_checks == 3
+    assert sleeps == [1.0, 2.0]
+    assert len(embedder.document_calls) == 1
+
+
+def test_verification_stays_failed_after_bounded_retries_without_retrying_upload():
+    class PermanentMissingStore(FakeStore):
+        def list_chunk_ids(self, doc_id):
+            ids = super().list_chunk_ids(doc_id)
+            if self.upsert_calls:
+                return {i for i in ids if not i.endswith("c0001")}
+            return ids
+
+    sleeps = []
+    events = []
+    pipeline, store, _, _ = make_pipeline(
+        store=PermanentMissingStore(),
+        verify_attempts=3,
+        sleep_fn=sleeps.append,
+    )
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+
+    with pytest.raises(
+        IngestError,
+        match=r"missing 1 of 2 chunks.*after 3 verification attempts.*1 chunks failed verification",
+    ):
+        pipeline.ingest_pdf(
+            data,
+            "doc.pdf",
+            on_progress=lambda stage, fraction, detail="": events.append(
+                (stage, fraction, detail)
+            ),
+        )
+
+    assert store.upsert_calls == 1
+    assert sleeps == [1.0, 2.0]
+    assert all(fraction < 1.0 for _, fraction, _ in events)
+
+
+def test_verification_listing_errors_are_retried_then_reported():
+    class BrokenVerificationStore(FakeStore):
+        def list_chunk_ids(self, doc_id):
+            if self.upsert_calls:
+                raise VectorStoreError("list unavailable")
+            return super().list_chunk_ids(doc_id)
+
+    sleeps = []
+    pipeline, _, _, _ = make_pipeline(
+        store=BrokenVerificationStore(),
+        verify_attempts=2,
+        sleep_fn=sleeps.append,
+    )
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+
+    with pytest.raises(
+        IngestError,
+        match=(
+            r"Could not verify stored chunks.*after 2 verification attempts.*list unavailable.*"
+            r"0 of 2 chunks are stored and verified; 2 chunks failed verification"
+        ),
+    ):
+        pipeline.ingest_pdf(data, "doc.pdf")
+    assert sleeps == [1.0]
+
+
+def test_partial_upsert_response_reports_counts_and_resume_reuses_stored():
+    embedder = FakeEmbedder(batch_size=2)
+    pipeline, store, _, _ = make_pipeline(embedder=embedder)
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+    original_upsert = store.upsert_chunks
+
+    def partial_upsert(chunks, embeddings):
+        store.upsert_calls += 1
+        chunk_list = list(chunks)
+        for chunk in chunk_list[:1]:
+            store.stored[chunk.chunk_id] = {
+                "doc_id": chunk.doc_id,
+                "filename": chunk.filename,
+                "page": chunk.page,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+            }
+        raise VectorStoreError(
+            "Pinecone stored 1 of 2 chunks (1 failed). First error: timeout",
+            stored_count=1,
+            failed_count=1,
+        )
+
+    store.upsert_chunks = partial_upsert
+    with pytest.raises(
+        IngestError,
+        match=r"Indexing failed.*stored 1 of 2 chunks.*1 of 2 chunks are stored; 1 chunks failed",
+    ):
+        pipeline.ingest_pdf(data, "doc.pdf")
+    assert len(store.stored) == 1
+
+    store.upsert_chunks = original_upsert
+    result = pipeline.ingest_pdf(data, "doc.pdf")
+
+    assert result.chunk_count == 2
+    assert result.reused_chunks == 1
+    assert len(store.stored) == 2
+    assert store.upsert_calls == 2
+
+
+def test_ingest_reports_all_progress_stages_with_monotonic_fractions():
+    embedder = FakeEmbedder(batch_size=1)
+    pipeline, _, _, _ = make_pipeline(embedder=embedder)
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+    events = []
+
+    pipeline.ingest_pdf(
+        data,
+        "doc.pdf",
+        on_progress=lambda stage, fraction, detail="": events.append((stage, fraction)),
+    )
+
+    stages = [stage for stage, _ in events]
+    fractions = [fraction for _, fraction in events]
+    assert stages[:2] == ["Extracting", "Chunking"]
+    assert "Embedding" in stages
+    assert "Storing in Pinecone" in stages
+    assert stages[-1] == "Verifying"
+    assert all(0.0 <= fraction <= 1.0 for fraction in fractions)
+    assert all(a <= b for a, b in zip(fractions, fractions[1:]))
+    assert fractions[-1] < 1.0
+
+
+def test_updated_content_with_same_filename_removes_old_version():
+    pipeline, store, _, _ = make_pipeline()
+    old_data = make_pdf_bytes(["Refunds are available within 10 days."])
+    new_data = make_pdf_bytes(["Refunds are available within 30 days."])
+    old = pipeline.ingest_pdf(old_data, "handbook.pdf")
+    unrelated = pipeline.ingest_pdf(make_pdf_bytes(["Shipping takes 3 days."]), "notes.pdf")
+
+    new = pipeline.ingest_pdf(new_data, "handbook.pdf")
+
+    assert new.doc_id != old.doc_id
+    assert new.replaced_existing is True
+    assert store.deleted == [old.doc_id]
+    assert pipeline.store.document_chunk_count(old.doc_id) == 0
+    docs = pipeline.list_documents()
+    assert sorted((d.filename, d.doc_id) for d in docs) == [
+        ("handbook.pdf", new.doc_id),
+        ("notes.pdf", unrelated.doc_id),
+    ]
+
+
+def test_failed_update_keeps_old_version_and_does_not_delete_it():
+    pipeline, store, embedder, _ = make_pipeline()
+    old_data = make_pdf_bytes(["Refunds are available within 10 days."])
+    new_data = make_pdf_bytes(["Refunds are available within 30 days."])
+    old = pipeline.ingest_pdf(old_data, "handbook.pdf")
+    embedder.error = EmbeddingError("rate limit")
+
+    with pytest.raises(IngestError, match="Could not create embeddings"):
+        pipeline.ingest_pdf(new_data, "handbook.pdf")
+
+    assert store.deleted == []
+    assert pipeline.store.document_chunk_count(old.doc_id) == old.chunk_count
+
+
+def test_renamed_identical_pdf_updates_filename_without_duplicates():
+    pipeline, store, embedder, _ = make_pipeline()
+    data = make_pdf_bytes(["Refunds are available within 30 days."])
+    first = pipeline.ingest_pdf(data, "handbook.pdf")
+
+    second = pipeline.ingest_pdf(data, "renamed.pdf")
+
+    assert second.doc_id == first.doc_id
+    assert second.replaced_existing is True
+    assert second.reused_chunks == 0
+    assert len(store.stored) == second.chunk_count
+    assert all(meta["filename"] == "renamed.pdf" for meta in store.stored.values())
+    assert store.deleted == []
+    assert len(embedder.document_calls) == 2
+    docs = pipeline.list_documents()
+    assert [(d.filename, d.doc_id) for d in docs] == [("renamed.pdf", second.doc_id)]
+
+
+def test_interrupted_rename_retry_updates_all_remaining_chunk_filenames():
+    # Two chunks on two pages so a partial upsert can leave one chunk with the
+    # old filename and one with the new filename.
+    pipeline, store, embedder, _ = make_pipeline()
+    data = make_pdf_bytes(["First page text.", "Second page text."])
+    first = pipeline.ingest_pdf(data, "handbook.pdf")
+    store.upsert_errors = {store.upsert_calls + 1: 1}
+
+    with pytest.raises(IngestError, match="stored 1 of 2 chunks"):
+        pipeline.ingest_pdf(data, "renamed.pdf")
+    stored_names = {meta["filename"] for meta in store.stored.values()}
+    assert stored_names == {"renamed.pdf", "handbook.pdf"}
+
+    second = pipeline.ingest_pdf(data, "renamed.pdf")
+
+    assert second.doc_id == first.doc_id
+    assert second.replaced_existing is True
+    assert second.reused_chunks == 0
+    assert {meta["filename"] for meta in store.stored.values()} == {"renamed.pdf"}
+    docs = pipeline.list_documents()
+    assert [(d.filename, d.doc_id) for d in docs] == [("renamed.pdf", second.doc_id)]
 
 
 def test_stale_chunks_are_removed_after_new_chunks_are_stored():
@@ -498,6 +811,97 @@ def test_ask_passes_only_chunks_above_threshold_to_generator():
     assert answer.used_context is False
 
 
+def test_ask_with_doc_id_uses_only_selected_document_chunks_and_sources():
+    pipeline, store, _, generator = make_pipeline(top_k=5)
+    alpha = pipeline.ingest_pdf(
+        make_pdf_bytes(["Alpha policy: refunds take 30 days."]), "alpha.pdf"
+    )
+    beta = pipeline.ingest_pdf(
+        make_pdf_bytes(["Beta policy: refunds take 2 days."]), "beta.pdf"
+    )
+
+    answer = pipeline.ask("What is the refund policy?", doc_id=alpha.doc_id)
+
+    assert store.queries[-1]["doc_id"] == alpha.doc_id
+    assert {chunk.doc_id for chunk in generator.calls[-1]["chunks"]} == {alpha.doc_id}
+    assert [chunk.filename for chunk in generator.calls[-1]["chunks"]] == ["alpha.pdf"]
+    assert answer.sources == [SourceReference(filename="alpha.pdf", page=1)]
+    assert beta.doc_id not in {chunk.doc_id for chunk in generator.calls[-1]["chunks"]}
+
+    unscoped = pipeline.ask("What is the refund policy?")
+    assert store.queries[-1]["doc_id"] is None
+    assert {chunk.doc_id for chunk in generator.calls[-1]["chunks"]} == {
+        alpha.doc_id,
+        beta.doc_id,
+    }
+    assert unscoped.sources
+
+
+def test_stream_answer_with_doc_id_uses_only_selected_document():
+    generator = FakeStreamingGenerator()
+    pipeline, store, _, _ = make_pipeline(generator=generator, top_k=5)
+    alpha = pipeline.ingest_pdf(
+        make_pdf_bytes(["Alpha policy: refunds take 30 days."]), "alpha.pdf"
+    )
+    pipeline.ingest_pdf(
+        make_pdf_bytes(["Beta policy: refunds take 2 days."]), "beta.pdf"
+    )
+
+    stream = pipeline.stream_answer("What is the refund policy?", doc_id=alpha.doc_id)
+    list(stream)
+
+    assert store.queries[-1]["doc_id"] == alpha.doc_id
+    assert [chunk.filename for chunk in generator.calls[-1]["chunks"]] == ["alpha.pdf"]
+    assert stream.answer.sources == [SourceReference(filename="alpha.pdf", page=1)]
+
+
+def test_refusal_answers_do_not_show_sources_in_ask_or_stream():
+    refusal = "I could not find this in the uploaded documents. The excerpts cover another topic."
+
+    class RefusingGenerator(FakeGenerator):
+        def generate(self, question, chunks, history=()):
+            self.calls.append(
+                {"question": question, "chunks": list(chunks), "history": list(history)}
+            )
+            return Answer(
+                text=refusal,
+                sources=[SourceReference(filename="handbook.pdf", page=1)],
+                used_context=False,
+            )
+
+        def stream(self, question, chunks, history=()):
+            self.calls.append(
+                {"question": question, "chunks": list(chunks), "history": list(history)}
+            )
+
+            def iterator():
+                yield refusal
+                return Answer(
+                    text=refusal,
+                    sources=[SourceReference(filename="handbook.pdf", page=1)],
+                    used_context=False,
+                )
+
+            return iterator()
+
+    pipeline, _, _, _ = make_pipeline(generator=RefusingGenerator())
+    pipeline.ingest_pdf(
+        make_pdf_bytes(["Refunds are available within 30 days."]), "handbook.pdf"
+    )
+
+    answer = pipeline.ask("What is the refund policy?")
+    assert answer.text == refusal
+    assert answer.sources == []
+    assert answer.used_context is False
+
+    stream = pipeline.stream_answer("What is the refund policy?")
+    pieces = list(stream)
+    assert pieces == [refusal]
+    assert stream.answer.text == refusal
+    assert stream.answer.sources == []
+    assert stream.answer.used_context is False
+
+
 def test_ask_rejects_empty_question():
     pipeline, store, _, _ = make_pipeline()
 
@@ -586,3 +990,70 @@ def test_from_settings_requires_keys():
 
     with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
         RagPipeline.from_settings(settings)
+
+
+def test_from_settings_uses_batch_size_within_configured_rate(monkeypatch, tmp_path):
+    from app.services import rag_pipeline
+
+    captured = {}
+
+    class CapturingEmbedder:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.batch_size = kwargs["batch_size"]
+            self.model = kwargs["model"]
+            self.dimension = kwargs["dimension"]
+
+        def embed_query(self, text):
+            return [0.1, 0.2, 0.3]
+
+        def embed_documents(self, texts):
+            return [[0.1, 0.2, 0.3] for _ in texts]
+
+    class FakePineconeStore:
+        def __init__(self, **kwargs):
+            pass
+
+    class FakeAnswerGenerator:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(rag_pipeline, "GeminiEmbedder", CapturingEmbedder)
+    monkeypatch.setattr(rag_pipeline, "PineconeStore", FakePineconeStore)
+    monkeypatch.setattr(rag_pipeline, "AnswerGenerator", FakeAnswerGenerator)
+    settings = replace(
+        load_settings(env_file=None),
+        gemini_api_key="dummy-key",
+        pinecone_api_key="dummy-key",
+        gemini_embed_texts_per_minute=12,
+        embedding_cache_path=str(tmp_path / "cache.sqlite3"),
+    )
+
+    pipeline = RagPipeline.from_settings(settings)
+
+    assert captured["texts_per_minute"] == 12
+    assert captured["batch_size"] == 12
+    assert pipeline.embedder.batch_size <= 12
+
+
+def test_ingest_batches_never_exceed_configured_text_rate():
+    embedder = FakeEmbedder(batch_size=50)
+    pipeline, store, embedder, _ = make_pipeline(
+        embedder=embedder,
+        gemini_embed_texts_per_minute=2,
+        chunk_size=20,
+        chunk_overlap=0,
+    )
+    data = make_pdf_bytes(
+        [
+            "Refunds are available within 30 days for every order. Shipping takes three days after dispatch.",
+            "Returns need a receipt within fourteen days of delivery. Contact support for help.",
+        ]
+    )
+
+    result = pipeline.ingest_pdf(data, "handbook.pdf")
+
+    assert result.chunk_count > 2
+    assert len(embedder.document_calls) > 1
+    assert all(len(call) <= 2 for call in embedder.document_calls)
+    assert sum(len(call) for call in embedder.document_calls) == result.chunk_count

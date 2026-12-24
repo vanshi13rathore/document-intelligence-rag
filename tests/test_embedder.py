@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -126,6 +128,7 @@ def make_embedder(fake_client, timeline=None, **kwargs):
             texts_per_minute, clock=timeline.clock, sleep=timeline.sleep
         )
     params["rate_limiter"] = rate_limiter
+    params["texts_per_minute"] = texts_per_minute
     params.update(kwargs)
     embedder = GeminiEmbedder(**params)
     embedder.timeline = timeline
@@ -402,6 +405,22 @@ def test_rate_limiter_accepts_batch_sized_to_quota_and_rejects_larger():
         limiter.acquire(0)
 
 
+def test_default_batch_size_adapts_to_low_texts_per_minute():
+    timeline = FakeTimeline()
+    models = FakeModels()
+    embedder = make_embedder(
+        FakeClient(models),
+        timeline=timeline,
+        texts_per_minute=7,
+    )
+
+    assert embedder.batch_size == 7
+    embedder.embed_documents([f"text {i}" for i in range(10)])
+
+    assert [len(call["contents"]) for call in models.calls] == [7, 3]
+    assert all(len(call["contents"]) <= 7 for call in models.calls)
+
+
 def test_five_batches_of_50_texts_never_exceed_text_quota():
     timeline = FakeTimeline()
     models = FakeModels()
@@ -432,6 +451,44 @@ def test_five_batches_of_50_texts_never_exceed_text_quota():
         assert in_window <= 100
     # Two batches go at t=0, two at t=60s, and the last at t=120s.
     assert [when for when, _ in sent_at] == [0.0, 0.0, 60.0, 60.0, 120.0]
+
+
+def test_rate_limiter_is_safe_for_concurrent_callers():
+    lock = threading.Lock()
+    state = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        with lock:
+            return state["now"]
+
+    def sleep(seconds: float) -> None:
+        target = clock() + seconds
+        with lock:
+            sleeps.append(seconds)
+            if target > state["now"]:
+                state["now"] = target
+
+    limiter = RateLimiter(2, clock=clock, sleep=sleep)
+    barrier = threading.Barrier(8)
+
+    def worker(_: int) -> float:
+        barrier.wait(timeout=5)
+        limiter.acquire(1)
+        return clock()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        admitted_at = list(pool.map(worker, range(8)))
+
+    # At most two texts are admitted in any 60-second window.
+    assert len(admitted_at) == 8
+    for start in admitted_at:
+        in_window = sum(1 for when in admitted_at if start <= when < start + 60.0)
+        assert in_window <= 2
+    assert admitted_at.count(0.0) == 2
+    assert max(admitted_at) >= 60.0
+    assert sleeps
+    assert all(value > 0.0 for value in sleeps)
 
 
 def test_rate_limiter_rejects_non_positive_rate():
