@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          pytest -q -p no:cacheprovider -rA > pytest-output.txt 2>&1
+          python -m pytest -q -p no:cacheprovider -rA > pytest-output.txt 2>&1
           exit_code=$?
           cat pytest-output.txt
           if [ "$exit_code" -ne 0 ]; then
