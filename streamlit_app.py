@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import html
 import re
+import time
+from collections.abc import Callable, Iterable, Iterator
 
 import streamlit as st
 
@@ -1426,6 +1428,38 @@ def _render_chat_empty_state(
                 st.rerun()
 
 
+_STREAM_PIECE_RE = re.compile(r"\S+\s*|\s+")
+STREAM_PACING_SECONDS = 0.018
+STREAM_MAX_PACING_SECONDS = 1.2
+
+
+def _pace_answer_stream(
+    stream: Iterable[str],
+    *,
+    delay: float = STREAM_PACING_SECONDS,
+    max_delay: float = STREAM_MAX_PACING_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Iterator[str]:
+    """Yield word-sized pieces with bounded pauses so text streams visibly.
+
+    Gemini can send a short answer in one fast burst. Splitting each chunk
+    and pausing briefly makes progress visible. The total added delay is
+    capped so answers do not become slow.
+    """
+    remaining = max(0.0, max_delay)
+    for chunk in stream:
+        if not isinstance(chunk, str):
+            yield chunk
+            continue
+        pieces = _STREAM_PIECE_RE.findall(chunk)
+        for piece in pieces:
+            yield piece
+            if remaining > 0 and delay > 0:
+                wait = min(delay, remaining)
+                sleep(wait)
+                remaining -= wait
+
+
 def _render_chat(
     settings: Settings,
     pipeline: RagPipeline,
@@ -1552,7 +1586,7 @@ def _render_chat(
         answer_placeholder = st.empty()
         try:
             with answer_placeholder.container():
-                streamed_text = st.write_stream(stream) or ""
+                streamed_text = st.write_stream(_pace_answer_stream(stream)) or ""
         except Exception as exc:
             # Keep partial text if any, but do not save an incomplete answer.
             st.error(f"Could not answer the question: {exc}")

@@ -837,6 +837,44 @@ def test_ask_with_doc_id_uses_only_selected_document_chunks_and_sources():
     assert unscoped.sources
 
 
+def test_stream_answer_yields_before_generation_finishes():
+    events = []
+
+    class StepGenerator(FakeGenerator):
+        def stream(self, question, chunks, history=()):
+            def iterator():
+                events.append("first")
+                yield "Part one. "
+                events.append("second")
+                yield "Part two."
+                events.append("done")
+                return Answer(
+                    text="Part one. Part two.",
+                    sources=[SourceReference(filename="handbook.pdf", page=1)],
+                    used_context=True,
+                )
+
+            return iterator()
+
+    pipeline, _, _, _ = make_pipeline(generator=StepGenerator())
+    pipeline.ingest_pdf(
+        make_pdf_bytes(["Refunds are available within 30 days."]), "handbook.pdf"
+    )
+
+    stream = pipeline.stream_answer("What is the refund policy?")
+    iterator = iter(stream)
+    assert stream.answer is None
+    assert next(iterator) == "Part one. "
+    assert events == ["first"]
+    assert stream.answer is None
+    assert next(iterator) == "Part two."
+    assert events == ["first", "second"]
+    with pytest.raises(StopIteration):
+        next(iterator)
+    assert events == ["first", "second", "done"]
+    assert stream.answer.text == "Part one. Part two."
+
+
 def test_stream_answer_with_doc_id_uses_only_selected_document():
     generator = FakeStreamingGenerator()
     pipeline, store, _, _ = make_pipeline(generator=generator, top_k=5)

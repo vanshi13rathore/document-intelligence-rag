@@ -509,6 +509,29 @@ def test_stream_quota_error_exhausts_retries_and_reports_rate_limit():
     assert len(models.calls) == 2
 
 
+def test_stream_yields_each_chunk_before_reading_the_next():
+    consumed = []
+
+    class RecordingModels:
+        def generate_content_stream(self, *, model, contents, config):
+            def iterator():
+                consumed.append("first")
+                yield SimpleNamespace(text="First ")
+                consumed.append("second")
+                yield SimpleNamespace(text="Second [handbook.pdf, page 2].")
+
+            return iterator()
+
+    generator = make_generator(FakeClient(RecordingModels()))
+    stream = generator.stream("question", [make_chunk()])
+
+    assert consumed == []
+    assert next(stream) == "First "
+    assert consumed == ["first"]
+    assert next(stream) == "Second [handbook.pdf, page 2]."
+    assert consumed == ["first", "second"]
+
+
 def test_stream_interrupted_after_partial_chunk_does_not_retry_or_repeat():
     models = FakeStreamModels(streams=[["Partial ", API_ERROR_500]])
     generator = make_generator(FakeClient(models), max_retries=2)
