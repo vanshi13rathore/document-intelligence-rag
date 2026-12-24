@@ -147,15 +147,22 @@ def make_settings(**overrides):
     return replace(settings, **overrides) if overrides else settings
 
 
-def install_pipeline(monkeypatch, pipeline):
-    settings = make_settings()
-    monkeypatch.setattr(config, "load_settings", lambda: settings)
+def install_pipeline(monkeypatch, pipeline, settings=None):
+    settings = settings or make_settings()
+    monkeypatch.setattr(config, "load_settings", lambda *args, **kwargs: settings)
     monkeypatch.setattr(
         RagPipeline,
         "from_settings",
-        classmethod(lambda cls, loaded_settings: pipeline),
+        classmethod(lambda cls, loaded_settings, **kwargs: pipeline),
     )
     return settings
+
+
+def make_demo_settings():
+    return make_settings(
+        app_mode="demo",
+        pinecone_namespace=config.DEMO_NAMESPACE,
+    )
 
 
 def send_question(app, question: str) -> None:
@@ -385,6 +392,73 @@ def test_failed_upload_can_be_retried_then_removed(monkeypatch):
     assert list(app.exception) == []
     assert not app.file_uploader[0].value
     assert not any(button.label == "Index uploaded files" for button in app.button)
+
+
+def test_demo_mode_hides_admin_controls_and_scopes_chat_to_demo_handbook(monkeypatch):
+    demo_document = IndexedDocument(
+        doc_id="d" * 64,
+        filename=config.DEMO_DOCUMENT_FILENAME,
+        chunk_count=3,
+        pages=[1, 2, 3],
+    )
+    personal_document = IndexedDocument(
+        doc_id="p" * 64,
+        filename="os.pdf",
+        chunk_count=1000,
+        pages=[1, 2],
+    )
+    fake_pipeline = FakePipeline(documents=[personal_document, demo_document])
+    install_pipeline(monkeypatch, fake_pipeline, make_demo_settings())
+
+    app = AppTest.from_file(str(APP_PATH), default_timeout=20)
+    app.run()
+
+    assert list(app.exception) == []
+    assert len(app.file_uploader) == 0
+    labels = [button.label for button in app.button]
+    for forbidden in (
+        "Upload a PDF",
+        "Index uploaded files",
+        "Delete",
+        "Confirm delete",
+        "Create Pinecone index",
+    ):
+        assert forbidden not in labels
+    rendered = "\n".join(block.value for block in app.markdown)
+    sidebar = "\n".join(block.value for block in app.sidebar.markdown)
+    assert config.DEMO_DOCUMENT_FILENAME in rendered
+    assert config.DEMO_DOCUMENT_FILENAME in sidebar
+    assert "os.pdf" not in rendered
+    assert "os.pdf" not in sidebar
+    assert "Ask questions about the demo handbook" in rendered
+    assert not any(box.label == "Chat with" for box in app.selectbox)
+
+    send_question(app, "What are the library opening hours?")
+    assert list(app.exception) == []
+    assert len(fake_pipeline.calls) == 1
+    assert fake_pipeline.calls[0]["doc_id"] == "d" * 64
+    assert fake_pipeline.ingest_calls == []
+    assert fake_pipeline.delete_calls == []
+
+
+def test_demo_mode_index_error_shows_no_admin_controls(monkeypatch):
+    class BrokenIndexPipeline(FakePipeline):
+        def index_status(self):
+            raise RuntimeError("Pinecone unreachable")
+
+    fake_pipeline = BrokenIndexPipeline()
+    install_pipeline(monkeypatch, fake_pipeline, make_demo_settings())
+    app = AppTest.from_file(str(APP_PATH), default_timeout=20)
+    app.run()
+
+    assert list(app.exception) == []
+    assert any(
+        "The public demo is not ready yet" in error.value for error in app.error
+    )
+    assert len(app.file_uploader) == 0
+    assert not any(button.label == "Create Pinecone index" for button in app.button)
+    rendered = "\n".join(block.value for block in app.markdown)
+    assert "Ask questions about the demo handbook" in rendered
 
 
 def test_chat_message_css_forces_readable_dark_text():

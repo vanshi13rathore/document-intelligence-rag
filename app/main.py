@@ -15,10 +15,27 @@ import logging
 import sys
 from pathlib import Path
 
-from app.config import ConfigError, Settings, load_settings
+from app.config import (
+    DEMO_DOCUMENT_FILENAME,
+    ConfigError,
+    Settings,
+    load_settings,
+)
 from app.services.rag_pipeline import IngestError, RagPipeline
 
 logger = logging.getLogger("app.main")
+
+
+def _blocked_in_demo(settings: Settings, action: str) -> bool:
+    if not settings.is_demo:
+        return False
+    print(
+        f"ERROR: '{action}' is disabled in public demo mode. Use local mode for "
+        "admin operations. To prepare the read-only demo, run "
+        "'APP_MODE=demo python -m app.demo_seed'.",
+        file=sys.stderr,
+    )
+    return True
 
 
 def _print_index_status(settings: Settings, pipeline: RagPipeline) -> None:
@@ -48,6 +65,8 @@ def cmd_status(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def cmd_create_index(settings: Settings, args: argparse.Namespace) -> int:
+    if _blocked_in_demo(settings, "create-index"):
+        return 2
     pipeline = RagPipeline.from_settings(settings)
     created = pipeline.ensure_index(create=True)
     if created:
@@ -58,6 +77,8 @@ def cmd_create_index(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def cmd_ingest(settings: Settings, args: argparse.Namespace) -> int:
+    if _blocked_in_demo(settings, "ingest"):
+        return 2
     pipeline = RagPipeline.from_settings(settings)
     pipeline.ensure_index(create=False)
     failed = False
@@ -105,7 +126,22 @@ def cmd_ingest(settings: Settings, args: argparse.Namespace) -> int:
 def cmd_ask(settings: Settings, args: argparse.Namespace) -> int:
     pipeline = RagPipeline.from_settings(settings)
     pipeline.ensure_index(create=False)
-    answer = pipeline.ask(args.question)
+    if settings.is_demo:
+        # Defense in depth: the demo answer is limited to the authored handbook.
+        demo_documents = [
+            document
+            for document in pipeline.list_documents()
+            if document.filename == DEMO_DOCUMENT_FILENAME
+        ]
+        if not demo_documents:
+            print(
+                "ERROR: The public demo handbook is not loaded in the demo namespace.",
+                file=sys.stderr,
+            )
+            return 1
+        answer = pipeline.ask(args.question, doc_id=demo_documents[0].doc_id)
+    else:
+        answer = pipeline.ask(args.question)
     print(answer.text)
     if answer.sources:
         print("\nSources:")
@@ -115,6 +151,8 @@ def cmd_ask(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def cmd_delete(settings: Settings, args: argparse.Namespace) -> int:
+    if _blocked_in_demo(settings, "delete"):
+        return 2
     pipeline = RagPipeline.from_settings(settings)
     pipeline.ensure_index(create=False)
     documents = pipeline.list_documents()

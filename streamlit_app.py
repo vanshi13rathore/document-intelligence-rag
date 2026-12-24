@@ -10,7 +10,7 @@ import re
 
 import streamlit as st
 
-from app.config import Settings, load_settings
+from app.config import DEMO_DOCUMENT_FILENAME, Settings, load_settings
 from app.models import ChatTurn, IndexedDocument
 from app.services.rag_pipeline import RagPipeline
 
@@ -67,6 +67,12 @@ _BRAND_HTML = """
   <a class="di-nav-link" href="#chat-section">AI assistant</a>
 </nav>
 """
+
+_DEMO_BRAND_HTML = _BRAND_HTML.replace(
+    "AI document workspace", "Read-only public demo"
+).replace(
+    '  <a class="di-nav-link" href="#upload-section">Upload PDFs</a>\n', ""
+)
 
 APP_CSS = """
 <style>
@@ -795,10 +801,18 @@ def _chunk_label(chunk_count: int) -> str:
     return f"{chunk_count} chunk" if chunk_count == 1 else f"{chunk_count} chunks"
 
 
+def _streamlit_secrets() -> dict[str, str] | None:
+    """Return Streamlit secrets as a plain dict, or None when no file exists."""
+    try:
+        return {str(key): str(value) for key, value in st.secrets.items()}
+    except Exception:
+        return None
+
+
 @st.cache_resource(show_spinner="Preparing your workspace...")
 def get_resources() -> tuple[Settings, RagPipeline]:
     """Load settings and build the pipeline once per server process."""
-    settings = load_settings()
+    settings = load_settings(secrets=_streamlit_secrets())
     return settings, RagPipeline.from_settings(settings)
 
 
@@ -864,7 +878,12 @@ def _render_connection_status(
     )
 
 
-def _render_document_card(document: IndexedDocument, pipeline: RagPipeline) -> None:
+def _render_document_card(
+    document: IndexedDocument,
+    pipeline: RagPipeline,
+    *,
+    allow_delete: bool = True,
+) -> None:
     page_count = len(document.pages)
     pages = ", ".join(str(page) for page in document.pages[:6]) or "-"
     if len(document.pages) > 6:
@@ -883,7 +902,7 @@ def _render_document_card(document: IndexedDocument, pipeline: RagPipeline) -> N
             unsafe_allow_html=True,
         )
         st.caption(f"Pages with text: {pages} · ID {document.doc_id[:12]}")
-        if st.session_state.get("confirm_delete") == document.doc_id:
+        if allow_delete and st.session_state.get("confirm_delete") == document.doc_id:
             st.warning(
                 f"Delete '{document.filename}' and its {document.chunk_count} chunks?"
             )
@@ -911,7 +930,7 @@ def _render_document_card(document: IndexedDocument, pipeline: RagPipeline) -> N
             ):
                 st.session_state.pop("confirm_delete", None)
                 st.rerun()
-        elif st.button(
+        elif allow_delete and st.button(
             "Delete",
             key=f"delete_{document.doc_id}",
             icon=":material/delete:",
@@ -1093,29 +1112,38 @@ def render_sidebar(
 ) -> None:
     """Render the navy workspace sidebar library."""
     with st.sidebar:
-        st.markdown(_BRAND_HTML, unsafe_allow_html=True)
+        st.markdown(
+            _DEMO_BRAND_HTML if settings.is_demo else _BRAND_HTML,
+            unsafe_allow_html=True,
+        )
 
         _render_connection_status(settings, index_ready, index_problem, index_missing)
 
         if not index_ready:
-            st.error(
-                "The Pinecone index does not exist yet. Create it to start indexing documents."
-                if index_missing
-                else f"The Pinecone index is not ready: {index_problem or 'connection error'}"
-            )
-            if st.button(
-                "Create Pinecone index",
-                type="primary",
-                use_container_width=True,
-                key="create_pinecone_index",
-            ):
-                try:
-                    pipeline.ensure_index(create=True)
-                except Exception as exc:
-                    st.error(f"Could not create the index: {exc}")
-                else:
-                    st.success("Index created.")
-                    st.rerun()
+            if settings.is_demo:
+                st.error(
+                    "The public demo is not ready yet. The demo owner needs to "
+                    "prepare the demo data."
+                )
+            else:
+                st.error(
+                    "The Pinecone index does not exist yet. Create it to start indexing documents."
+                    if index_missing
+                    else f"The Pinecone index is not ready: {index_problem or 'connection error'}"
+                )
+                if st.button(
+                    "Create Pinecone index",
+                    type="primary",
+                    use_container_width=True,
+                    key="create_pinecone_index",
+                ):
+                    try:
+                        pipeline.ensure_index(create=True)
+                    except Exception as exc:
+                        st.error(f"Could not create the index: {exc}")
+                    else:
+                        st.success("Index created.")
+                        st.rerun()
         else:
             st.markdown(
                 f'<div class="di-status-copy">Connected to <strong>{_safe(settings.pinecone_index_name)}</strong> in {_safe(settings.pinecone_region)}.</div>',
@@ -1123,10 +1151,11 @@ def render_sidebar(
             )
 
         st.divider()
+        library_heading = "Demo document" if settings.is_demo else "Document library"
         st.markdown(
             '<div id="library-section" class="di-page-anchor"></div>'
             '<div class="di-section-label">Library</div>'
-            '<div class="di-side-heading">Document library</div>',
+            f'<div class="di-side-heading">{library_heading}</div>',
             unsafe_allow_html=True,
         )
         if doc_error:
@@ -1146,11 +1175,17 @@ def render_sidebar(
         ]
 
         if not doc_error and index_ready and not documents:
-            st.caption("No documents indexed yet. Upload a PDF above to start.")
+            st.caption(
+                "The public demo document is not loaded yet."
+                if settings.is_demo
+                else "No documents indexed yet. Upload a PDF above to start."
+            )
         elif not doc_error and documents and not visible_docs:
             st.caption("No documents match your search.")
         for document in visible_docs:
-            _render_document_card(document, pipeline)
+            _render_document_card(
+                document, pipeline, allow_delete=not settings.is_demo
+            )
 
         st.divider()
         if st.button(
@@ -1170,6 +1205,29 @@ def _render_hero(
     pipeline: RagPipeline,
     index_ready: bool,
 ) -> tuple[bool, list[IndexedDocument], str | None]:
+    if settings.is_demo:
+        st.markdown(
+            """
+            <div class="di-hero">
+              <div class="di-eyebrow">Read-only portfolio demo</div>
+              <h1 class="di-hero-title">Ask questions about the demo handbook</h1>
+              <p class="di-hero-copy">
+                This public demo contains one authored sample document about a
+                fictional library. Answers use retrieved excerpts and show
+                page-level sources. Upload, deletion, and admin controls are
+                turned off.
+              </p>
+              <div class="di-hero-points">
+                <span>Read-only demo</span>
+                <span>One sample PDF</span>
+                <span>Page-level sources</span>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return False, [], None
+
     hero_col, action_col = st.columns([3.4, 1], vertical_alignment="center")
     with hero_col:
         st.markdown(
@@ -1244,11 +1302,19 @@ def _render_stats(
 
 
 def _render_recent_documents(
-    documents: list[IndexedDocument], doc_error: str | None
+    documents: list[IndexedDocument],
+    doc_error: str | None,
+    *,
+    is_demo: bool = False,
 ) -> None:
+    description = (
+        "The authored sample document in this read-only public demo."
+        if is_demo
+        else "Documents currently in your library. Use the sidebar to search, manage, or delete files."
+    )
     st.markdown(
         '<div class="di-section-head"><h2>Recent documents</h2>'
-        "<p>Documents currently in your library. Use the sidebar to search, manage, or delete files.</p></div>",
+        f"<p>{description}</p></div>",
         unsafe_allow_html=True,
     )
     if doc_error:
@@ -1258,12 +1324,18 @@ def _render_recent_documents(
         )
         return
     if not documents:
+        empty_title = "Demo document not loaded yet" if is_demo else "No documents yet"
+        empty_copy = (
+            "The demo owner needs to run the demo preparation step before questions can be answered."
+            if is_demo
+            else "Upload a text-based PDF from the sidebar to build your document library."
+        )
         st.markdown(
             f"""
             <div class="di-empty">
               <div class="di-empty-mark" aria-hidden="true">{_DOCUMENT_ICON}</div>
-              <h3>No documents yet</h3>
-              <p>Upload a text-based PDF from the sidebar to build your document library.</p>
+              <h3>{empty_title}</h3>
+              <p>{empty_copy}</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1290,26 +1362,43 @@ def _render_recent_documents(
         )
 
 
-def _render_chat_empty_state(index_ready: bool, documents: list[IndexedDocument]) -> None:
+def _render_chat_empty_state(
+    index_ready: bool,
+    documents: list[IndexedDocument],
+    *,
+    is_demo: bool = False,
+) -> None:
     if not index_ready:
+        if is_demo:
+            title = "Public demo is not ready"
+            copy = "The demo owner needs to prepare the demo index before questions can be answered."
+        else:
+            title = "Connect your document library"
+            copy = "Create the Pinecone index in the sidebar, then upload a PDF to start asking questions."
         st.markdown(
-            """
+            f"""
             <div class="di-empty">
               <div class="di-empty-mark" aria-hidden="true">✦</div>
-              <h3>Connect your document library</h3>
-              <p>Create the Pinecone index in the sidebar, then upload a PDF to start asking questions.</p>
+              <h3>{title}</h3>
+              <p>{copy}</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
         return
     if not documents:
+        if is_demo:
+            title = "Demo document not loaded yet"
+            copy = "The demo owner needs to prepare the sample document before questions can be answered."
+        else:
+            title = "Your library is ready for its first document"
+            copy = "Upload a PDF from the sidebar. Then ask a question and I will answer from the retrieved excerpts."
         st.markdown(
-            """
+            f"""
             <div class="di-empty">
               <div class="di-empty-mark" aria-hidden="true">✦</div>
-              <h3>Your library is ready for its first document</h3>
-              <p>Upload a PDF from the sidebar. Then ask a question and I will answer from the retrieved excerpts.</p>
+              <h3>{title}</h3>
+              <p>{copy}</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1350,30 +1439,58 @@ def _render_chat(
         unsafe_allow_html=True,
     )
 
+    if settings.is_demo:
+        # Defense in depth: only the authored handbook can enter demo answers.
+        documents = [
+            document
+            for document in documents
+            if document.filename == DEMO_DOCUMENT_FILENAME
+        ]
     documents_by_id = {document.doc_id: document for document in documents}
-    valid_scopes = [ALL_DOCUMENTS_SCOPE] + [document.doc_id for document in documents]
-    if st.session_state.get(CHAT_SCOPE_KEY) not in valid_scopes:
-        # The previously selected document was deleted or is no longer listed.
-        st.session_state[CHAT_SCOPE_KEY] = ALL_DOCUMENTS_SCOPE
+    if settings.is_demo:
+        valid_scopes = [document.doc_id for document in documents]
+        selected_scope = valid_scopes[0] if valid_scopes else None
+        st.session_state[CHAT_SCOPE_KEY] = selected_scope
+        st.markdown(
+            f'<div class="di-status-copy">Demo document: '
+            f'<strong>{_safe(DEMO_DOCUMENT_FILENAME)}</strong>. '
+            "Questions are limited to this document.</div>",
+            unsafe_allow_html=True,
+        )
+        scope_doc_id = selected_scope
+        chat_enabled = index_ready and selected_scope is not None
+    else:
+        valid_scopes = [ALL_DOCUMENTS_SCOPE] + [
+            document.doc_id for document in documents
+        ]
+        if st.session_state.get(CHAT_SCOPE_KEY) not in valid_scopes:
+            # The previously selected document was deleted or is no longer listed.
+            st.session_state[CHAT_SCOPE_KEY] = ALL_DOCUMENTS_SCOPE
 
-    def scope_label(scope_value: str) -> str:
-        if scope_value == ALL_DOCUMENTS_SCOPE:
-            return "All Documents"
-        document = documents_by_id.get(scope_value)
-        return f"{document.filename} ({document.doc_id[:8]})" if document else scope_value
+        def scope_label(scope_value: str) -> str:
+            if scope_value == ALL_DOCUMENTS_SCOPE:
+                return "All Documents"
+            document = documents_by_id.get(scope_value)
+            return (
+                f"{document.filename} ({document.doc_id[:8]})"
+                if document
+                else scope_value
+            )
 
-    selected_scope = st.selectbox(
-        "Chat with",
-        options=valid_scopes,
-        key=CHAT_SCOPE_KEY,
-        format_func=scope_label,
-        help="Choose All Documents or one PDF. One PDF restricts search to that document only.",
-        disabled=not index_ready,
-    )
-    scope_doc_id = None if selected_scope == ALL_DOCUMENTS_SCOPE else selected_scope
-    previous_scope = st.session_state.get(
-        CHAT_SCOPE_HISTORY_KEY, ALL_DOCUMENTS_SCOPE
-    )
+        selected_scope = st.selectbox(
+            "Chat with",
+            options=valid_scopes,
+            key=CHAT_SCOPE_KEY,
+            format_func=scope_label,
+            help="Choose All Documents or one PDF. One PDF restricts search to that document only.",
+            disabled=not index_ready,
+        )
+        scope_doc_id = (
+            None if selected_scope == ALL_DOCUMENTS_SCOPE else selected_scope
+        )
+        chat_enabled = index_ready
+
+    previous_scope = st.session_state.get(CHAT_SCOPE_HISTORY_KEY, ALL_DOCUMENTS_SCOPE)
     if previous_scope != selected_scope:
         # Do not send answers from another document scope to the model.
         st.session_state.history = []
@@ -1381,7 +1498,9 @@ def _render_chat(
 
     pending_question = st.session_state.pop("pending_question", None)
     if not st.session_state.messages and not pending_question:
-        _render_chat_empty_state(index_ready, documents)
+        _render_chat_empty_state(
+            index_ready, documents, is_demo=settings.is_demo
+        )
 
     for message in st.session_state.messages:
         avatar = "👤" if message["role"] == "user" else "🤖"
@@ -1398,7 +1517,7 @@ def _render_chat(
                 placeholder="Ask a question about your documents...",
                 key="chat_question",
                 label_visibility="collapsed",
-                disabled=not index_ready,
+                disabled=not chat_enabled,
             )
         with send_col:
             submitted = st.form_submit_button(
@@ -1406,7 +1525,7 @@ def _render_chat(
                 type="primary",
                 icon=":material/arrow_upward:",
                 use_container_width=True,
-                disabled=not index_ready,
+                disabled=not chat_enabled,
             )
     question = pending_question
     if submitted and typed and typed.strip():
@@ -1478,8 +1597,9 @@ def main() -> None:
     except Exception as exc:
         st.error(f"Cannot start: {exc}")
         st.info(
-            "Copy `.env.example` to `.env`, set `GEMINI_API_KEY` and `PINECONE_API_KEY`, "
-            "then reload this page."
+            "For local runs, copy `.env.example` to `.env` and set `GEMINI_API_KEY` "
+            "and `PINECONE_API_KEY`. For Streamlit Community Cloud, add them to "
+            "the app secrets, then reload this page."
         )
         return
 
@@ -1501,6 +1621,12 @@ def main() -> None:
         index_problem = str(exc).strip() or "Could not read the Pinecone index status."
 
     documents, doc_error = _fetch_documents(pipeline, index_ready)
+    if settings.is_demo:
+        documents = [
+            document
+            for document in documents
+            if document.filename == DEMO_DOCUMENT_FILENAME
+        ]
 
     st.markdown('<div id="dashboard-section" class="di-page-anchor"></div>', unsafe_allow_html=True)
     uploaded_changed, updated_docs, updated_error = _render_hero(
@@ -1522,7 +1648,7 @@ def main() -> None:
     if index_problem and info is not None:
         st.warning(index_problem)
     _render_stats(documents, doc_error)
-    _render_recent_documents(documents, doc_error)
+    _render_recent_documents(documents, doc_error, is_demo=settings.is_demo)
 
     st.markdown('<div class="di-page-anchor"></div>', unsafe_allow_html=True)
     _render_chat(settings, pipeline, index_ready, documents)

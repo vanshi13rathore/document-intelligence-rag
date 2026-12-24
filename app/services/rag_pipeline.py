@@ -92,10 +92,12 @@ class RagPipeline:
         verify_base_delay: float = DEFAULT_VERIFY_BASE_DELAY,
         verify_max_delay: float = DEFAULT_VERIFY_MAX_DELAY,
         sleep_fn: Callable[[float], None] | None = None,
+        allow_demo_writes: bool = False,
     ) -> None:
         if verify_attempts <= 0:
             raise ValueError("verify_attempts must be greater than 0.")
         self.settings = settings
+        self.allow_demo_writes = allow_demo_writes
         self.embedder = embedder
         self.store = store
         self.retriever = retriever
@@ -106,8 +108,14 @@ class RagPipeline:
         self._sleep = sleep_fn or time.sleep
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> "RagPipeline":
-        """Build the pipeline with real Gemini and Pinecone clients."""
+    def from_settings(
+        cls, settings: Settings, *, allow_demo_writes: bool = False
+    ) -> "RagPipeline":
+        """Build the pipeline with real Gemini and Pinecone clients.
+
+        Public demo pipelines are read-only unless the dedicated seed command
+        explicitly enables writes for the demo namespace.
+        """
         gemini_key = settings.require_gemini()
         pinecone_key = settings.require_pinecone()
 
@@ -140,12 +148,25 @@ class RagPipeline:
             min_score=settings.min_similarity_score,
         )
         generator = AnswerGenerator(api_key=gemini_key, model=settings.chat_model)
-        return cls(settings, embedder, store, retriever, generator)
+        return cls(
+            settings,
+            embedder,
+            store,
+            retriever,
+            generator,
+            allow_demo_writes=allow_demo_writes,
+        )
+
+    def _require_writes_allowed(self, action: str) -> None:
+        if self.settings.is_demo and not self.allow_demo_writes:
+            raise PermissionError(f"{action} is disabled in public demo mode.")
 
     # ----- index management -------------------------------------------------
 
     def ensure_index(self, create: bool = False) -> bool:
         """Check the Pinecone index. Create it only when ``create`` is True."""
+        if create:
+            self._require_writes_allowed("Creating a Pinecone index")
         return bool(self.store.ensure_ready(create=create))
 
     def index_status(self) -> dict[str, Any] | None:
@@ -172,6 +193,8 @@ class RagPipeline:
         with fractions from 0 to 1. Raises IngestError with the stored and
         failed chunk counts on any failure.
         """
+
+        self._require_writes_allowed("PDF ingestion")
 
         def report(stage: str, fraction: float, detail: str = "") -> None:
             if on_progress is not None:
@@ -506,4 +529,5 @@ class RagPipeline:
 
     def delete_document(self, doc_id: str) -> int:
         """Delete one document's chunks. Returns the number of chunks removed."""
+        self._require_writes_allowed("Document deletion")
         return self.store.delete_document(doc_id)
