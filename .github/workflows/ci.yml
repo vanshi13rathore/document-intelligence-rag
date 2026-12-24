@@ -20,4 +20,14 @@ jobs:
       - name: Compile check
         run: python -m compileall -q app streamlit_app.py tests
       - name: Run tests
-        run: pytest -q -p no:cacheprovider
+        shell: bash
+        run: |
+          set +e
+          pytest -q -p no:cacheprovider -rA > pytest-output.txt 2>&1
+          exit_code=$?
+          cat pytest-output.txt
+          if [ "$exit_code" -ne 0 ]; then
+            summary=$(tail -n 25 pytest-output.txt | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g' | cut -c1-2500)
+            echo "::error title=Pytest failure::${summary}"
+          fi
+          exit "$exit_code"
