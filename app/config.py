@@ -16,6 +16,11 @@ from dotenv import load_dotenv
 
 DEMO_NAMESPACE = "public-demo"
 DEMO_DOCUMENT_FILENAME = "public-demo-handbook.pdf"
+DEMO_ALLOWED_FILENAMES = (
+    DEMO_DOCUMENT_FILENAME,
+    "os.pdf",
+    "sample.pdf",
+)
 VALID_APP_MODES = ("local", "demo")
 
 

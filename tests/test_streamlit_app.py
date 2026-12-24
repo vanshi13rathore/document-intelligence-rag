@@ -432,9 +432,9 @@ def test_demo_mode_hides_admin_controls_and_scopes_chat_to_demo_handbook(monkeyp
     )
     personal_document = IndexedDocument(
         doc_id="p" * 64,
-        filename="os.pdf",
-        chunk_count=1000,
-        pages=[1, 2],
+        filename="resume.pdf",
+        chunk_count=5,
+        pages=[1],
     )
     fake_pipeline = FakePipeline(documents=[personal_document, demo_document])
     install_pipeline(monkeypatch, fake_pipeline, make_demo_settings())
@@ -457,10 +457,10 @@ def test_demo_mode_hides_admin_controls_and_scopes_chat_to_demo_handbook(monkeyp
     sidebar = "\n".join(block.value for block in app.sidebar.markdown)
     assert config.DEMO_DOCUMENT_FILENAME in rendered
     assert config.DEMO_DOCUMENT_FILENAME in sidebar
-    assert "os.pdf" not in rendered
-    assert "os.pdf" not in sidebar
-    assert "Ask questions about the demo handbook" in rendered
-    assert not any(box.label == "Chat with" for box in app.selectbox)
+    assert "resume.pdf" not in rendered
+    assert "resume.pdf" not in sidebar
+    assert "Ask questions about the demo documents" in rendered
+    assert any(box.label == "Chat with" for box in app.selectbox)
 
     send_question(app, "What are the library opening hours?")
     assert list(app.exception) == []
@@ -468,6 +468,37 @@ def test_demo_mode_hides_admin_controls_and_scopes_chat_to_demo_handbook(monkeyp
     assert fake_pipeline.calls[0]["doc_id"] == "d" * 64
     assert fake_pipeline.ingest_calls == []
     assert fake_pipeline.delete_calls == []
+
+
+def test_demo_mode_lists_approved_study_documents_and_allows_scope_choice(monkeypatch):
+    documents = [
+        IndexedDocument("o" * 64, "os.pdf", 1000, list(range(3, 332))),
+        IndexedDocument("s" * 64, "sample.pdf", 226, list(range(1, 113))),
+        IndexedDocument("d" * 64, config.DEMO_DOCUMENT_FILENAME, 3, [1, 2, 3]),
+        IndexedDocument("p" * 64, "resume.pdf", 5, [1]),
+    ]
+    fake_pipeline = FakePipeline(documents=documents)
+    install_pipeline(monkeypatch, fake_pipeline, make_demo_settings())
+
+    app = AppTest.from_file(str(APP_PATH), default_timeout=20)
+    app.run()
+    assert list(app.exception) == []
+    rendered = "\n".join(block.value for block in app.markdown)
+    sidebar = "\n".join(block.value for block in app.sidebar.markdown)
+    for filename in ("os.pdf", "sample.pdf", config.DEMO_DOCUMENT_FILENAME):
+        assert filename in rendered
+        assert filename in sidebar
+    assert "resume.pdf" not in rendered
+    assert "resume.pdf" not in sidebar
+    scope = next(box for box in app.selectbox if box.label == "Chat with")
+    assert scope.options == [f"{config.DEMO_DOCUMENT_FILENAME} (dddddddd)", "os.pdf (oooooooo)", "sample.pdf (ssssssss)"]
+
+    scope.select("sample.pdf (ssssssss)").run()
+    send_question(app, "Explain linked lists.")
+    assert list(app.exception) == []
+    assert fake_pipeline.calls[-1]["doc_id"] == "s" * 64
+    assert len(app.file_uploader) == 0
+    assert not any(button.label == "Delete" for button in app.button)
 
 
 def test_demo_mode_index_error_shows_no_admin_controls(monkeypatch):
@@ -487,7 +518,7 @@ def test_demo_mode_index_error_shows_no_admin_controls(monkeypatch):
     assert len(app.file_uploader) == 0
     assert not any(button.label == "Create Pinecone index" for button in app.button)
     rendered = "\n".join(block.value for block in app.markdown)
-    assert "Ask questions about the demo handbook" in rendered
+    assert "Ask questions about the demo documents" in rendered
 
 
 def test_chat_message_css_forces_readable_dark_text():

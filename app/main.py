@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from app.config import (
-    DEMO_DOCUMENT_FILENAME,
+    DEMO_ALLOWED_FILENAMES,
     ConfigError,
     Settings,
     load_settings,
@@ -127,19 +127,36 @@ def cmd_ask(settings: Settings, args: argparse.Namespace) -> int:
     pipeline = RagPipeline.from_settings(settings)
     pipeline.ensure_index(create=False)
     if settings.is_demo:
-        # Defense in depth: the demo answer is limited to the authored handbook.
+        # Defense in depth: only allowlisted demo documents can enter answers.
+        all_documents = pipeline.list_documents()
         demo_documents = [
             document
-            for document in pipeline.list_documents()
-            if document.filename == DEMO_DOCUMENT_FILENAME
+            for document in all_documents
+            if document.filename in DEMO_ALLOWED_FILENAMES
+        ]
+        unexpected = [
+            document
+            for document in all_documents
+            if document.filename not in DEMO_ALLOWED_FILENAMES
         ]
         if not demo_documents:
             print(
-                "ERROR: The public demo handbook is not loaded in the demo namespace.",
+                "ERROR: No approved demo documents are loaded in the demo namespace.",
                 file=sys.stderr,
             )
             return 1
-        answer = pipeline.ask(args.question, doc_id=demo_documents[0].doc_id)
+        if unexpected and len(demo_documents) > 1:
+            names = ", ".join(sorted({document.filename for document in unexpected}))
+            print(
+                f"ERROR: The demo namespace contains unexpected documents ({names}). "
+                "Refusing to answer until they are removed.",
+                file=sys.stderr,
+            )
+            return 1
+        if len(demo_documents) == 1:
+            answer = pipeline.ask(args.question, doc_id=demo_documents[0].doc_id)
+        else:
+            answer = pipeline.ask(args.question)
     else:
         answer = pipeline.ask(args.question)
     print(answer.text)

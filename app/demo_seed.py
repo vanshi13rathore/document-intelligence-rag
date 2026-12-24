@@ -14,6 +14,7 @@ import argparse
 import sys
 
 from app.config import (
+    DEMO_ALLOWED_FILENAMES,
     DEMO_DOCUMENT_FILENAME,
     DEMO_NAMESPACE,
     ConfigError,
@@ -58,7 +59,7 @@ def seed_demo(
     unexpected = [
         document
         for document in documents
-        if document.filename != DEMO_DOCUMENT_FILENAME
+        if document.filename not in DEMO_ALLOWED_FILENAMES
     ]
     if unexpected:
         names = ", ".join(sorted({document.filename for document in unexpected}))
@@ -70,17 +71,20 @@ def seed_demo(
         )
         return 1
 
-    if (
-        not replace
-        and len(documents) == 1
-        and documents[0].filename == DEMO_DOCUMENT_FILENAME
-    ):
-        document = documents[0]
-        print(
-            f"Demo namespace '{DEMO_NAMESPACE}' is already ready: "
-            f"{document.filename} ({document.chunk_count} chunks, "
-            f"id={document.doc_id[:12]})."
+    handbook = next(
+        (
+            document
+            for document in documents
+            if document.filename == DEMO_DOCUMENT_FILENAME
+        ),
+        None,
+    )
+    if not replace and handbook is not None:
+        summary = ", ".join(
+            f"{document.filename} ({document.chunk_count} chunks)"
+            for document in documents
         )
+        print(f"Demo namespace '{DEMO_NAMESPACE}' is already ready: {summary}.")
         return 0
 
     try:
@@ -94,10 +98,13 @@ def seed_demo(
     except Exception as exc:
         print(f"ERROR: Could not verify the demo namespace: {exc}", file=sys.stderr)
         return 1
-    if [document.filename for document in documents] != [DEMO_DOCUMENT_FILENAME]:
+    filenames = {document.filename for document in documents}
+    if DEMO_DOCUMENT_FILENAME not in filenames or any(
+        filename not in DEMO_ALLOWED_FILENAMES for filename in filenames
+    ):
         print(
             f"ERROR: Verification failed. The '{DEMO_NAMESPACE}' namespace does not "
-            "contain exactly the one demo document.",
+            "contain exactly the approved demo documents.",
             file=sys.stderr,
         )
         return 1

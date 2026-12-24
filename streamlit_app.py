@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator
 
 import streamlit as st
 
-from app.config import DEMO_DOCUMENT_FILENAME, Settings, load_settings
+from app.config import DEMO_ALLOWED_FILENAMES, Settings, load_settings
 from app.models import ChatTurn, IndexedDocument
 from app.services.rag_pipeline import RagPipeline
 
@@ -825,6 +825,16 @@ def _init_state() -> None:
         st.session_state.history = []
 
 
+def _demo_documents(documents: list[IndexedDocument]) -> list[IndexedDocument]:
+    """Keep only approved demo documents, in allowlist order."""
+    order = {
+        filename: index
+        for index, filename in enumerate(DEMO_ALLOWED_FILENAMES)
+    }
+    allowed = [document for document in documents if document.filename in order]
+    return sorted(allowed, key=lambda document: order[document.filename])
+
+
 def _fetch_documents(
     pipeline: RagPipeline, index_ready: bool
 ) -> tuple[list[IndexedDocument], str | None]:
@@ -1153,7 +1163,7 @@ def render_sidebar(
             )
 
         st.divider()
-        library_heading = "Demo document" if settings.is_demo else "Document library"
+        library_heading = "Demo documents" if settings.is_demo else "Document library"
         st.markdown(
             '<div id="library-section" class="di-page-anchor"></div>'
             '<div class="di-section-label">Library</div>'
@@ -1178,7 +1188,7 @@ def render_sidebar(
 
         if not doc_error and index_ready and not documents:
             st.caption(
-                "The public demo document is not loaded yet."
+                "The public demo documents are not loaded yet."
                 if settings.is_demo
                 else "No documents indexed yet. Upload a PDF above to start."
             )
@@ -1212,16 +1222,16 @@ def _render_hero(
             """
             <div class="di-hero">
               <div class="di-eyebrow">Read-only portfolio demo</div>
-              <h1 class="di-hero-title">Ask questions about the demo handbook</h1>
+              <h1 class="di-hero-title">Ask questions about the demo documents</h1>
               <p class="di-hero-copy">
-                This public demo contains one authored sample document about a
-                fictional library. Answers use retrieved excerpts and show
+                This public demo contains a fictional library handbook and
+                approved study PDFs. Answers use retrieved excerpts and show
                 page-level sources. Upload, deletion, and admin controls are
                 turned off.
               </p>
               <div class="di-hero-points">
                 <span>Read-only demo</span>
-                <span>One sample PDF</span>
+                <span>Approved PDFs</span>
                 <span>Page-level sources</span>
               </div>
             </div>
@@ -1326,7 +1336,7 @@ def _render_recent_documents(
         )
         return
     if not documents:
-        empty_title = "Demo document not loaded yet" if is_demo else "No documents yet"
+        empty_title = "Demo documents not loaded yet" if is_demo else "No documents yet"
         empty_copy = (
             "The demo owner needs to run the demo preparation step before questions can be answered."
             if is_demo
@@ -1390,7 +1400,7 @@ def _render_chat_empty_state(
         return
     if not documents:
         if is_demo:
-            title = "Demo document not loaded yet"
+            title = "Demo documents not loaded yet"
             copy = "The demo owner needs to prepare the sample document before questions can be answered."
         else:
             title = "Your library is ready for its first document"
@@ -1474,21 +1484,41 @@ def _render_chat(
     )
 
     if settings.is_demo:
-        # Defense in depth: only the authored handbook can enter demo answers.
-        documents = [
-            document
-            for document in documents
-            if document.filename == DEMO_DOCUMENT_FILENAME
-        ]
+        # Defense in depth: only allowlisted documents can enter demo answers.
+        documents = _demo_documents(documents)
     documents_by_id = {document.doc_id: document for document in documents}
+
+    def scope_label(scope_value: str) -> str:
+        if scope_value == ALL_DOCUMENTS_SCOPE:
+            return "All Documents"
+        document = documents_by_id.get(scope_value)
+        return (
+            f"{document.filename} ({document.doc_id[:8]})"
+            if document
+            else scope_value
+        )
+
     if settings.is_demo:
         valid_scopes = [document.doc_id for document in documents]
-        selected_scope = valid_scopes[0] if valid_scopes else None
-        st.session_state[CHAT_SCOPE_KEY] = selected_scope
+        if valid_scopes and st.session_state.get(CHAT_SCOPE_KEY) not in valid_scopes:
+            st.session_state[CHAT_SCOPE_KEY] = valid_scopes[0]
+        if valid_scopes:
+            selected_scope = st.selectbox(
+                "Chat with",
+                options=valid_scopes,
+                key=CHAT_SCOPE_KEY,
+                format_func=scope_label,
+                help="Choose one approved demo document.",
+                disabled=not index_ready,
+            )
+        else:
+            selected_scope = None
+            st.session_state.pop(CHAT_SCOPE_KEY, None)
+        names = ", ".join(document.filename for document in documents) or "not loaded"
         st.markdown(
-            f'<div class="di-status-copy">Demo document: '
-            f'<strong>{_safe(DEMO_DOCUMENT_FILENAME)}</strong>. '
-            "Questions are limited to this document.</div>",
+            f'<div class="di-status-copy">Demo documents: '
+            f'<strong>{_safe(names)}</strong>. '
+            "Questions are limited to the selected document.</div>",
             unsafe_allow_html=True,
         )
         scope_doc_id = selected_scope
@@ -1500,16 +1530,6 @@ def _render_chat(
         if st.session_state.get(CHAT_SCOPE_KEY) not in valid_scopes:
             # The previously selected document was deleted or is no longer listed.
             st.session_state[CHAT_SCOPE_KEY] = ALL_DOCUMENTS_SCOPE
-
-        def scope_label(scope_value: str) -> str:
-            if scope_value == ALL_DOCUMENTS_SCOPE:
-                return "All Documents"
-            document = documents_by_id.get(scope_value)
-            return (
-                f"{document.filename} ({document.doc_id[:8]})"
-                if document
-                else scope_value
-            )
 
         selected_scope = st.selectbox(
             "Chat with",
@@ -1656,11 +1676,7 @@ def main() -> None:
 
     documents, doc_error = _fetch_documents(pipeline, index_ready)
     if settings.is_demo:
-        documents = [
-            document
-            for document in documents
-            if document.filename == DEMO_DOCUMENT_FILENAME
-        ]
+        documents = _demo_documents(documents)
 
     st.markdown('<div id="dashboard-section" class="di-page-anchor"></div>', unsafe_allow_html=True)
     uploaded_changed, updated_docs, updated_error = _render_hero(

@@ -105,6 +105,23 @@ def test_demo_seeder_adds_only_the_handbook_and_is_idempotent(capsys):
     assert len(pipeline.ingest_calls) == 2
 
 
+def test_demo_seeder_keeps_approved_copied_documents_without_reembedding(capsys):
+    approved = [
+        IndexedDocument("o" * 64, "os.pdf", 1000, [3, 331]),
+        IndexedDocument("s" * 64, "sample.pdf", 226, [1, 112]),
+        IndexedDocument("d" * 64, DEMO_DOCUMENT_FILENAME, 3, [1, 2, 3]),
+    ]
+    pipeline = FakeSeedPipeline(approved)
+    assert seed_demo(demo_settings(), pipeline=pipeline) == 0
+    assert pipeline.ingest_calls == []
+    assert [doc.filename for doc in pipeline.documents] == [
+        "os.pdf",
+        "sample.pdf",
+        DEMO_DOCUMENT_FILENAME,
+    ]
+    assert "already ready" in capsys.readouterr().out
+
+
 def test_demo_pipeline_blocks_writes_without_seed_permission():
     settings = demo_settings()
 
