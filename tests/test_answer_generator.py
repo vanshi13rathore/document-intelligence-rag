@@ -150,6 +150,8 @@ def test_generates_answer_with_context_rules_and_sources():
     assert call["model"] == "gemini-2.5-flash"
     assert call["config"].system_instruction == SYSTEM_INSTRUCTION
     assert "Do not use outside knowledge" in call["config"].system_instruction
+    assert "minor OCR noise" in call["config"].system_instruction
+    assert call["config"].temperature == 0.2
     prompt = call_text(call, 0)
     assert "[Source 1: handbook.pdf, page 2]" in prompt
     assert "Refunds are available within 30 days." in prompt
@@ -353,6 +355,7 @@ def test_helpers_build_prompt_and_unique_sources():
 def test_system_instruction_requires_missing_info_statement_and_supplied_labels():
     assert "do not contain enough information" in SYSTEM_INSTRUCTION
     assert "Never cite a file, page number, or Source number that is not listed" in SYSTEM_INSTRUCTION
+    assert "write a separate [filename, page N] citation for each page" in SYSTEM_INSTRUCTION
     assert "Do not skip steps" in SYSTEM_INSTRUCTION
 
 
@@ -408,6 +411,33 @@ def test_citation_to_nonexistent_source_is_removed():
     assert "Source 9" not in answer.text
     assert "sample.pdf" not in answer.text
     assert [(s.filename, s.page) for s in answer.sources] == [("handbook.pdf", 2)]
+
+
+def test_valid_multi_page_citation_is_split_into_single_page_citations():
+    chunks = [make_chunk("c1", page=2), make_chunk("c2", page=5)]
+    cleaned, dropped = sanitize_citations(
+        "Fact [handbook.pdf, page 2, 5] and [handbook.pdf, pages 2 and 5].",
+        chunks,
+    )
+
+    assert dropped == 0
+    assert cleaned == (
+        "Fact [handbook.pdf, page 2] [handbook.pdf, page 5] and "
+        "[handbook.pdf, page 2] [handbook.pdf, page 5]."
+    )
+
+
+def test_multi_page_citation_drops_only_invalid_pages():
+    chunks = [make_chunk("c1", page=2), make_chunk("c2", page=5)]
+    cleaned, dropped = sanitize_citations(
+        "Fact [handbook.pdf, page 2, 9] and [other.pdf, page 2, 5].",
+        chunks,
+    )
+
+    assert dropped == 3
+    assert cleaned == "Fact [handbook.pdf, page 2] and."
+    assert "page 9" not in cleaned
+    assert "other.pdf" not in cleaned
 
 
 def test_valid_source_number_citations_are_kept():

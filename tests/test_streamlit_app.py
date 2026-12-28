@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -224,7 +223,7 @@ def test_streamlit_streams_answer_once_with_sources_and_history(monkeypatch):
     assert "dummy-key" not in app.chat_message[1].markdown[0].value
 
 
-def test_streamlit_renders_answer_progressively(monkeypatch):
+def test_streamlit_passes_through_stream_without_artificial_pacing(monkeypatch):
     fake_pipeline = FakePipeline()
     install_pipeline(monkeypatch, fake_pipeline)
     original_write_stream = st.write_stream
@@ -233,7 +232,7 @@ def test_streamlit_renders_answer_progressively(monkeypatch):
     def recording_write_stream(stream, *args, **kwargs):
         def wrapped():
             for piece in stream:
-                recorded.append((time.monotonic(), piece))
+                recorded.append(piece)
                 yield piece
 
         return original_write_stream(wrapped(), *args, **kwargs)
@@ -245,11 +244,8 @@ def test_streamlit_renders_answer_progressively(monkeypatch):
     send_question(app, "What is the refund policy?")
     assert list(app.exception) == []
 
-    assert "".join(piece for _, piece in recorded) == "Hello world [wrong.pdf, page 9]."
-    # Two raw Gemini chunks are split into several visible pieces.
-    assert len(recorded) > 2
-    # The pieces reach Streamlit over time instead of in one burst.
-    assert recorded[-1][0] - recorded[0][0] >= 0.05
+    assert recorded == ["Hello ", "world [wrong.pdf, page 9]."]
+    assert app.chat_message[1].markdown[0].value == "Hello world [handbook.pdf, page 1]."
 
 
 def test_open_dashboard_list_documents_and_render_chat_make_no_requests(monkeypatch):

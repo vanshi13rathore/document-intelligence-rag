@@ -28,7 +28,7 @@ Useful information is often locked inside long PDF files. Reading every file by 
 - Conversation history for follow-up questions.
 - Streamlit chat interface with token-by-token streamed answers, indexing status, document list, source references, error messages, and a clear-conversation button.
 - Per-PDF chat scope: choose **All Documents** or one PDF. One PDF filters retrieval inside Pinecone with its `doc_id`, so other PDFs cannot enter the answer context. History is cleared when the scope changes, and deleting the active PDF resets the selector to **All Documents**.
-- Read-only public demo mode for a portfolio deployment. It uses the separate `public-demo` Pinecone namespace, shows only an authored sample handbook, hides upload/delete/admin controls, and blocks write methods unless the dedicated seeder enables them.
+- Read-only public demo mode for a portfolio deployment. It uses the separate `public-demo` Pinecone namespace, shows only the allowlisted demo documents (handbook, OS, and DSA study PDFs), hides upload/delete/admin controls, and blocks write methods unless the dedicated seeder enables them.
 - Command-line tool for the same local operations, with admin commands blocked in demo mode.
 
 ## Architecture
@@ -529,7 +529,7 @@ The tests do not need real API keys or network access. Gemini and Pinecone calls
 
 ## Future improvements
 
-- Add per-visitor rate limiting, authentication, and per-user document namespaces for multi-user deployments. The current public demo is read-only with one sample document.
+- Add per-visitor rate limiting, authentication, and per-user document namespaces for multi-user deployments. The current public demo is read-only with three allowlisted documents.
 - Add OCR for scanned PDFs and show skipped-page warnings in the upload result.
 - Replace the full vector-ID scan in `list_documents` with a small document registry table for large libraries.
 - Re-evaluate `MIN_SIMILARITY_SCORE` and `TOP_K` on a larger, multi-document labeled dataset before changing defaults.
