@@ -77,6 +77,6 @@ def build_demo_pdf() -> bytes:
             )
             if result < 0:
                 raise ValueError("Demo handbook text does not fit on its page.")
-        return document.tobytes(garbage=4, deflate=True)
+        return document.tobytes(garbage=4, deflate=True, no_new_id=True)
     finally:
         document.close()
