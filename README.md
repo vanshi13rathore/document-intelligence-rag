@@ -4,6 +4,11 @@ A PDF question-answering system built with Python, Google Gemini, Pinecone, and 
 
 Upload PDF files. The app extracts text page by page, splits it into chunks, creates embeddings with Gemini, and stores them in Pinecone. When you ask a question, the app finds the most similar chunks and asks Gemini to answer **only from those chunks**. Each answer shows the source file names and page numbers. Follow-up questions use the recent conversation.
 
+**Live demo:** <https://document-intelligence-ragghhj.streamlit.app/> (read-only public demo)<br>
+**Repository:** <https://github.com/vanshi13rathore/document-intelligence-rag>
+
+[![CI](https://github.com/vanshi13rathore/document-intelligence-rag/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vanshi13rathore/document-intelligence-rag/actions/workflows/ci.yml)
+
 ## Problem statement
 
 Useful information is often locked inside long PDF files. Reading every file by hand is slow, and a general chatbot can answer without evidence or invent details. This project provides a practical document question-answering workflow: it indexes PDF text, retrieves the most relevant passages, limits each answer to those passages, and shows the file name and page for checking. Users can also limit chat to one selected PDF. The project is designed for local use and portfolio review; it is not a hosted multi-user product.
@@ -30,6 +35,66 @@ Useful information is often locked inside long PDF files. Reading every file by 
 - Per-PDF chat scope: choose **All Documents** or one PDF. One PDF filters retrieval inside Pinecone with its `doc_id`, so other PDFs cannot enter the answer context. History is cleared when the scope changes, and deleting the active PDF resets the selector to **All Documents**.
 - Read-only public demo mode for a portfolio deployment. It uses the separate `public-demo` Pinecone namespace, shows only the allowlisted demo documents (handbook, OS, and DSA study PDFs), hides upload/delete/admin controls, and blocks write methods unless the dedicated seeder enables them.
 - Command-line tool for the same local operations, with admin commands blocked in demo mode.
+
+## Screenshots
+
+These screenshots show the current live public demo at <https://document-intelligence-ragghhj.streamlit.app/>.
+
+### Workspace overview
+
+![Workspace overview of the live demo](docs/screenshots/01-home-desktop.png)
+
+### Handbook answer with page-level citations
+
+![Handbook answer with page citations and sources](docs/screenshots/02-handbook-answer.png)
+
+### OS study PDF answer (selected-document scope)
+
+![OS answer about processes and threads with page citations](docs/screenshots/03-os-answer.png)
+
+### DSA study PDF answer
+
+![Linked list answer with page citations](docs/screenshots/04-dsa-answer.png)
+
+### Refusal when the selected document does not cover the topic
+
+![Refusal answer with no citations and no sources](docs/screenshots/05-refusal.png)
+
+### Mobile layout
+
+<img src="docs/screenshots/06-mobile-answer.png" alt="Mobile layout with an answer and sources" width="320">
+
+## Example questions and answers
+
+These examples were observed on the live public demo. Answers are generated from the retrieved excerpts, so the wording can change between runs. The demo limits each question to the selected document.
+
+| Selected document | Question | Observed result |
+|---|---|---|
+| `public-demo-handbook.pdf` | What are the library opening hours? | Correct hours: Monday to Thursday 9:00 AM to 8:00 PM, Friday and Saturday 9:00 AM to 5:00 PM, Sunday closed, and closed on public holidays. Each fact cites `[public-demo-handbook.pdf, page 1]`. The Sources panel lists pages 1, 3, and 2. |
+| `os.pdf` | What is the difference between a process and a thread? | Explanatory answer with citations `[os.pdf, page 113]`, `[os.pdf, page 38]`, and `[os.pdf, page 169]`. The Sources panel lists pages 169, 113, 168, and 38. |
+| `sample.pdf` | Explain linked lists. | Structured answer about nodes, head and tail pointers, and complexity, with citations `[sample.pdf, page 20]`, `[sample.pdf, page 21]`, and `[sample.pdf, page 28]`. The Sources panel lists pages 20, 21, 29, and 28. |
+| `sample.pdf` | Explain binary search. | The answer says the uploaded documents do not contain enough information to fully explain binary search, and cites the page that mentions it (`[sample.pdf, page 88]`). |
+| `public-demo-handbook.pdf` | What is virtual memory? | Refused: "I could not find this in the uploaded documents." No citations and no Sources panel. |
+
+A real answer from the live demo (handbook, page 1):
+
+```text
+The library opening hours are:
+
+- Monday to Thursday: 9:00 AM to 8:00 PM [public-demo-handbook.pdf, page 1]
+- Friday and Saturday: 9:00 AM to 5:00 PM [public-demo-handbook.pdf, page 1]
+- Sunday: Closed [public-demo-handbook.pdf, page 1]
+
+The library is also closed on public holidays [public-demo-handbook.pdf, page 1].
+```
+
+A real refusal from the live demo (handbook selected, question about virtual memory):
+
+```text
+I could not find this in the uploaded documents.
+```
+
+The refusal has no citations and no Sources panel.
 
 ## Architecture
 
@@ -175,6 +240,7 @@ document-intelligence-rag/
 │   ├── test_threshold_sweep.py
 │   ├── test_config.py
 │   ├── test_demo.py
+│   ├── test_demo_copy.py
 │   ├── test_main.py
 │   ├── test_rag_pipeline.py
 │   └── test_streamlit_app.py
@@ -340,7 +406,7 @@ The demo mode does not add login or per-visitor rate limiting. The public URL ca
 
 ## Deploy to Streamlit Community Cloud
 
-The repository is prepared for Streamlit Community Cloud, but deployment is an account action you must perform yourself. The application has not been deployed by the repository setup.
+The public demo is deployed on Streamlit Community Cloud at <https://document-intelligence-ragghhj.streamlit.app/> from the `main` branch of this repository. To deploy your own copy, follow the steps below. Deployment is an account action you must perform yourself.
 
 ### Deployment settings
 
@@ -481,7 +547,7 @@ source .venv/bin/activate
 pytest -q -p no:cacheprovider
 ```
 
-The tests do not need real API keys or network access. Gemini and Pinecone calls are replaced with fakes. GitHub Actions runs the compile check and test suite on pushes and pull requests using `.github/workflows/ci.yml`. Tests cover:
+The tests do not need real API keys or network access. Gemini and Pinecone calls are replaced with fakes. The suite contains 280 tests. GitHub Actions runs the compile check and test suite on pushes and pull requests using `.github/workflows/ci.yml`. The latest workflow run on `main` passed. Tests cover:
 
 - PDF text extraction, page numbers, metadata, PDF ID, and file-size checks before reading a file
 - Empty, non-PDF, corrupted, encrypted, and scanned PDFs
