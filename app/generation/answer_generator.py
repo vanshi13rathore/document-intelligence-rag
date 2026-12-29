@@ -56,9 +56,10 @@ _SOURCE_NUMBER_RE = re.compile(
 _SOURCE_REF_RE = re.compile(r"\(\s*Source\s+(\d+)\s*\)", re.IGNORECASE)
 _MULTI_PAGE_CITE_RE = re.compile(
     r"([\[(])\s*([^\[\]()\n]+?)\s*,\s*pages?\s+"
-    r"(\d+(?:\s*(?:,|and|&)\s*\d+)+)\s*([\])])",
+    r"(\d+(?:\s*(?:[-\u2013\u2014]|,|&|\band\b)\s*\d+)+)\s*([\])])",
     re.IGNORECASE,
 )
+_MAX_CITATION_PAGE_RANGE = 50
 _PAGE_CITE_RE = re.compile(
     r"([\[(])\s*([^\[\]()\n]+?)\s*,\s*page\s+(\d+)\s*([\])])",
     re.IGNORECASE,
@@ -141,6 +142,34 @@ def collect_sources(chunks: Sequence[RetrievedChunk]) -> list[SourceReference]:
     return sources
 
 
+def _expand_page_spec(spec: str) -> tuple[list[int], int]:
+    """Expand a page list such as '2, 5-7' into unique pages in order.
+
+    Returns the pages and the number of invalid or oversized range tokens.
+    """
+    pages: list[int] = []
+    seen: set[int] = set()
+    invalid = 0
+    for token in re.split(r"\s*(?:,|&|\band\b)\s*", spec, flags=re.IGNORECASE):
+        token = token.strip()
+        if not token:
+            continue
+        match = re.fullmatch(r"(\d+)\s*(?:[-\u2013\u2014]\s*(\d+))?", token)
+        if match is None:
+            invalid += 1
+            continue
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+        if end < start or end - start >= _MAX_CITATION_PAGE_RANGE:
+            invalid += 1
+            continue
+        for page in range(start, end + 1):
+            if page not in seen:
+                seen.add(page)
+                pages.append(page)
+    return pages, invalid
+
+
 def sanitize_citations(text: str, chunks: Sequence[RetrievedChunk]) -> tuple[str, int]:
     """Remove citations that do not match the supplied chunk metadata.
 
@@ -163,7 +192,8 @@ def sanitize_citations(text: str, chunks: Sequence[RetrievedChunk]) -> tuple[str
     def replace_multi_page_cite(match: re.Match[str]) -> str:
         nonlocal dropped
         filename = match.group(2).strip()
-        pages = [int(value) for value in re.findall(r"\d+", match.group(3))]
+        pages, invalid_ranges = _expand_page_spec(match.group(3))
+        dropped += invalid_ranges
         kept: list[str] = []
         for page in pages:
             if (filename, page) in allowed_labels:

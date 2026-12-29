@@ -427,6 +427,31 @@ def test_valid_multi_page_citation_is_split_into_single_page_citations():
     )
 
 
+def test_multi_page_citation_expands_page_ranges():
+    chunks = [make_chunk("c1", "os.pdf", 169), make_chunk("c2", "os.pdf", 170)]
+    cleaned, dropped = sanitize_citations(
+        "Fact [os.pdf, page 169, 169-170] and [os.pdf, pages 169\u2013170].",
+        chunks,
+    )
+
+    assert dropped == 0
+    assert cleaned == (
+        "Fact [os.pdf, page 169] [os.pdf, page 170] and "
+        "[os.pdf, page 169] [os.pdf, page 170]."
+    )
+
+
+def test_multi_page_range_drops_invalid_and_reversed_ranges():
+    chunks = [make_chunk("c1", page=2)]
+    cleaned, dropped = sanitize_citations(
+        "Fact [handbook.pdf, page 2, 3-4] and [handbook.pdf, page 5-4].",
+        chunks,
+    )
+
+    assert dropped == 3
+    assert cleaned == "Fact [handbook.pdf, page 2] and."
+
+
 def test_multi_page_citation_drops_only_invalid_pages():
     chunks = [make_chunk("c1", page=2), make_chunk("c2", page=5)]
     cleaned, dropped = sanitize_citations(
