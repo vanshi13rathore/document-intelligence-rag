@@ -68,7 +68,7 @@ Repository: <https://github.com/vanshi13rathore/document-intelligence-rag>
 - The embedder checks that the response count matches the batch and that every vector has exactly `dimension` values.
 - Batching: batch size is `min(50, GEMINI_EMBED_TEXTS_PER_MINUTE)` (default `min(50, 100) = 50`).
 - `RateLimiter` is a thread-safe sliding 60-second window. It counts texts, not API calls, and can wait before sending a batch so the configured texts-per-minute limit is respected across batches.
-- Retries on HTTP 429/500/502/503/504 and `RESOURCE_EXHAUSTED`/`UNAVAILABLE`: the shared helpers in `app/retry.py` read `RetryInfo.retryDelay`, then the `Retry-After` header, then the error text. The wait is Gemini's requested delay plus 0.25 s. Exponential backoff (1.5 s * 2^attempt) is used only when Gemini gives no delay. `GEMINI_EMBED_MAX_RETRIES` defaults to 5.
+- Retries on HTTP 429/500/502/503/504 and `RESOURCE_EXHAUSTED`/`UNAVAILABLE`: the shared helper `parse_retry_delay` in `app/retry.py` checks the `Retry-After` response header first, then `RetryInfo.retryDelay` in the error details, then the error text. The wait is Gemini's requested delay plus 0.25 s. Exponential backoff (1.5 s * 2^attempt) is used only when Gemini gives no delay. `GEMINI_EMBED_MAX_RETRIES` defaults to 5.
 - Quota guard: if the requested wait is over 120 seconds, or the error mentions a daily quota, the embedder stops immediately with a clear quota message instead of sleeping in the web process.
 - Question embeddings go through `CachedQueryEmbedder`; document embeddings are not cached.
 
@@ -79,7 +79,7 @@ Repository: <https://github.com/vanshi13rathore/document-intelligence-rag>
 **Simple:** Pinecone stores the text pieces and their numbers. Namespaces separate the private local documents from the public demo documents.
 
 **Technical (`app/vector_store/pinecone_store.py`):**
-- One serverless Pinecone index, `document-intelligence` by default, cloud `aws`, region `us-east-1`, metric `cosine`, dimension 768. Index settings must match settings.
+- One serverless Pinecone index, `document-intelligence` by default, cloud `aws`, region `us-east-1`, metric `cosine`, dimension 768. Index settings must match settings. The live demo uses an index named `vanshikarathore` instead of the default name.
 - `ensure_ready(create=False)` only reads and validates. It validates the index schema with the real SDK model (`DenseVectorField` / `describe` response): exactly one dense vector field, dimension equal to `EMBEDDING_DIMENSION`, metric `cosine`. A mismatch raises `IndexConfigError`. Index creation happens only when the caller passes `create=True` (the **Create Pinecone index** button in local mode or `python -m app.main create-index`).
 - Vector format: `id = chunk_id`, `values = 768 floats`, metadata `{doc_id, filename, page, chunk_index, text}`. Upserts use `batch_size=100` and the configured namespace.
 - Upsert response check: a batched upsert does not raise when some batches fail. The store reads `upserted_count` and `has_errors` from the response and raises `VectorStoreError` with stored and failed counts when anything was not accepted.

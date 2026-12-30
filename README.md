@@ -9,33 +9,6 @@ Upload PDF files. The app extracts text page by page, splits it into chunks, cre
 
 [![CI](https://github.com/vanshi13rathore/document-intelligence-rag/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vanshi13rathore/document-intelligence-rag/actions/workflows/ci.yml)
 
-## Problem statement
-
-Useful information is often locked inside long PDF files. Reading every file by hand is slow, and a general chatbot can answer without evidence or invent details. This project provides a practical document question-answering workflow: it indexes PDF text, retrieves the most relevant passages, limits each answer to those passages, and shows the file name and page for checking. Users can also limit chat to one selected PDF. The project is designed for local use and portfolio review; it is not a hosted multi-user product.
-
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
-![Streamlit](https://img.shields.io/badge/UI-Streamlit-red)
-![Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-orange)
-![Pinecone](https://img.shields.io/badge/Vector%20DB-Pinecone-green)
-
-## Features
-
-- PDF upload with file type and size validation (20 MB default).
-- Page-by-page text extraction with PyMuPDF. Empty, corrupted, encrypted, and scanned PDFs give clear messages.
-- Configurable chunk size and overlap. Chunk metadata keeps document ID, file name, page number, and chunk index.
-- Gemini embeddings (`gemini-embedding-001`, 768 dimensions) for both documents and questions.
-- Thread-safe rate limiting by number of embedded texts per minute, and retries for embeddings and answers that respect Gemini's `RetryInfo.retryDelay` on HTTP 429 responses. Long daily-quota waits fail at once with a clear message instead of blocking the app.
-- Persistent SQLite cache for question embeddings. The same question reuses its saved vector without a new Gemini call. Temporary SQLite lock errors do not disable the cache permanently.
-- Resumable ingestion: chunks already stored in Pinecone are not embedded or stored again. Upload the same file again to continue after a failure.
-- Pinecone storage with real SDK schema validation, namespace isolation, and replace/delete per document. Interrupted file-name updates are detected and completed on retry.
-- Similarity search with configurable `top_k` and minimum score.
-- Grounded answers with Gemini, source citations in the form `[filename, page N]`, and an explicit "not found" answer when no relevant text exists. Refusal answers do not show unrelated source cards.
-- Conversation history for follow-up questions.
-- Streamlit chat interface with token-by-token streamed answers, indexing status, document list, source references, error messages, and a clear-conversation button.
-- Per-PDF chat scope: choose **All Documents** or one PDF. One PDF filters retrieval inside Pinecone with its `doc_id`, so other PDFs cannot enter the answer context. History is cleared when the scope changes, and deleting the active PDF resets the selector to **All Documents**.
-- Read-only public demo mode for a portfolio deployment. It uses the separate `public-demo` Pinecone namespace, shows only the allowlisted demo documents (handbook, OS, and DSA study PDFs), hides upload/delete/admin controls, and blocks write methods unless the dedicated seeder enables them.
-- Command-line tool for the same local operations, with admin commands blocked in demo mode.
-
 ## Screenshots
 
 These screenshots show the current live public demo at <https://document-intelligence-ragghhj.streamlit.app/>.
@@ -96,6 +69,52 @@ I could not find this in the uploaded documents.
 
 The refusal has no citations and no Sources panel.
 
+## Problem statement
+
+Useful information is often locked inside long PDF files. Reading every file by hand is slow, and a general chatbot can answer without evidence or invent details. This project provides a practical document question-answering workflow: it indexes PDF text, retrieves the most relevant passages, limits each answer to those passages, and shows the file name and page for checking. Users can also limit chat to one selected PDF. The project is designed for local use and portfolio review; it is not a hosted multi-user product.
+
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
+![Streamlit](https://img.shields.io/badge/UI-Streamlit-red)
+![Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-orange)
+![Pinecone](https://img.shields.io/badge/Vector%20DB-Pinecone-green)
+
+## Features
+
+- PDF upload with file type and size validation (20 MB default).
+- Page-by-page text extraction with PyMuPDF. Empty, corrupted, encrypted, and scanned PDFs give clear messages.
+- Configurable chunk size and overlap. Chunk metadata keeps document ID, file name, page number, and chunk index.
+- Gemini embeddings (`gemini-embedding-001`, 768 dimensions) for both documents and questions.
+- Thread-safe rate limiting by number of embedded texts per minute, and retries for embeddings and answers that respect Gemini's `RetryInfo.retryDelay` on HTTP 429 responses. Long daily-quota waits fail at once with a clear message instead of blocking the app.
+- Persistent SQLite cache for question embeddings. The same question reuses its saved vector without a new Gemini call. Temporary SQLite lock errors do not disable the cache permanently.
+- Resumable ingestion: chunks already stored in Pinecone are not embedded or stored again. Upload the same file again to continue after a failure.
+- Pinecone storage with real SDK schema validation, namespace isolation, and replace/delete per document. Interrupted file-name updates are detected and completed on retry.
+- Similarity search with configurable `top_k` and minimum score.
+- Grounded answers with Gemini, source citations in the form `[filename, page N]`, and an explicit "not found" answer when no relevant text exists. Refusal answers do not show unrelated source cards.
+- Conversation history for follow-up questions.
+- Streamlit chat interface with streamed answers, indexing status, document list, source references, error messages, and a clear-conversation button. Text appears as Gemini response chunks arrive. A chunk can hold several tokens or a partial word, so output is not one token at a time.
+- Per-PDF chat scope: choose **All Documents** or one PDF. One PDF filters retrieval inside Pinecone with its `doc_id`, so other PDFs cannot enter the answer context. History is cleared when the scope changes, and deleting the active PDF resets the selector to **All Documents**.
+- Read-only public demo mode for a portfolio deployment. It uses the separate `public-demo` Pinecone namespace, shows only the allowlisted demo documents (handbook, OS, and DSA study PDFs), hides upload/delete/admin controls, and blocks write methods unless the dedicated seeder enables them.
+- Command-line tool for the same local operations, with admin commands blocked in demo mode.
+
+## Technology stack
+
+| Purpose | Tool | Version |
+|---|---|---|
+| Language | Python | 3.10+ (tested on 3.12) |
+| LLM and embeddings | `google-genai` (Gemini API) | 3.11.1 |
+| Vector database | `pinecone` | 11.0.0 |
+| PDF text extraction | `pymupdf` (PyMuPDF) | 2.3 |
+| User interface | `streamlit` | 1.68.0 |
+| Environment variables | `python-dotenv` | 1.2.4 |
+| Tests | `pytest` | 9.2.0 |
+
+Defaults:
+- Answer model: `gemini-2.5-flash`
+- Embedding model: `gemini-embedding-001`, `output_dimensionality=768`
+- Pinecone index: serverless, metric `cosine`, dimension 768, cloud `aws`, region `us-east-1`
+
+The embedding dimension and the Pinecone index dimension must be equal. `EMBEDDING_DIMENSION` sets both. The app refuses to use an index with a different dimension or metric.
+
 ## Architecture
 
 ```mermaid
@@ -140,10 +159,10 @@ flowchart TD
 
 1. **Load**: `load_pdf` checks the file, opens it with PyMuPDF, and extracts text for each page. It returns a `LoadedDocument` with a SHA-256 `doc_id`, title, author, and page count.
 2. **Chunk**: `chunk_document` splits each page into pieces of at most `CHUNK_SIZE` characters. Consecutive chunks overlap by about `CHUNK_OVERLAP` characters. Breaks prefer paragraph, line, sentence, or word boundaries. Chunk IDs look like `<doc_id[:16]>-p0003-c0012`, so they are stable for the same file.
-3. **Embed**: `GeminiEmbedder.embed_documents` sends chunks in batches with `task_type=RETRIEVAL_DOCUMENT` and `output_dimensionality=EMBEDDING_DIMENSION`. A rate limiter allows at most `GEMINI_EMBED_TEXTS_PER_MINUTE` texts in any 60-second window, across batches. On HTTP 429 responses, the retry waits for Gemini's `RetryInfo.retryDelay` (or `Retry-After` header) plus a small margin. Exponential backoff is used only when no wait time is given. A wait longer than 120 seconds (for example, a daily quota reset in 19 to 21 hours) is not slept: the embedder fails at once and shows a quota error in the UI. Daily quota errors fail without a retry.
+3. **Embed**: `GeminiEmbedder.embed_documents` sends chunks in batches with `task_type=RETRIEVAL_DOCUMENT` and `output_dimensionality=EMBEDDING_DIMENSION`. A rate limiter allows at most `GEMINI_EMBED_TEXTS_PER_MINUTE` texts in any 60-second window, across batches. On HTTP 429 responses, the retry waits for the delay Gemini asks for (`Retry-After` header or `RetryInfo.retryDelay`) plus a small margin. Exponential backoff is used only when no wait time is given. A wait longer than 120 seconds (for example, a daily quota reset in 19 to 21 hours) is not slept: the embedder fails at once and shows a quota error in the UI. Daily quota errors fail without a retry.
 4. **Store**: `RagPipeline.ingest_pdf` first lists stored chunk IDs for the document and checks all stored filenames. It embeds and upserts only the missing chunks, one batch at a time, so stored progress is kept when a later batch fails. After the last batch, it checks that every chunk ID exists in Pinecone. Old chunk IDs from a different version are deleted. If the same bytes are uploaded again, stored chunks are reused and not embedded again. If the bytes are unchanged but the file name is new, or a previous rename stopped partway, every affected chunk is stored again with the current file name. If the file name matches an older document with different bytes, the old version is removed only after the new version is verified.
 5. **Retrieve**: `Retriever.retrieve` embeds the question with `task_type=RETRIEVAL_QUERY`, then asks Pinecone for the `TOP_K` nearest chunks and drops results below `MIN_SIMILARITY_SCORE`. When one PDF is selected in the UI, the Pinecone query includes a `doc_id` filter.
-6. **Generate**: `AnswerGenerator.generate` sends a strict system prompt, the excerpts, recent history, and the question to Gemini. If no chunks pass the threshold, it returns a fixed "not found" message without calling Gemini. Rate-limit retries respect `RetryInfo.retryDelay`; a daily quota wait that is too long fails immediately with a quota message. The Streamlit UI uses `AnswerGenerator.stream` and `generate_content_stream` to show text as it arrives. The CLI uses the non-streaming path.
+6. **Generate**: `AnswerGenerator.generate` sends a strict system prompt, the excerpts, recent history, and the question to Gemini. If no chunks pass the threshold, it returns a fixed "not found" message without calling Gemini. Rate-limit retries respect `RetryInfo.retryDelay`; a daily quota wait that is too long fails immediately with a quota message. The Streamlit UI uses `AnswerGenerator.stream` and `generate_content_stream` to show text as it arrives. Gemini returns response chunks, not single tokens: one chunk can contain several tokens or a partial word. The CLI uses the non-streaming path.
 7. **Cite**: the answer includes `[filename, page N]` citations. After streaming ends, invalid citations are removed, the final text replaces the streamed text if needed, and the source list is built only from the retrieved chunks. If the model refuses because the excerpts do not answer the question, the source list is empty. If Gemini stops at the output token limit, the answer includes a short note that it may be incomplete.
 
 ### Document-specific chat filtering
@@ -188,7 +207,7 @@ Cache limitations:
 - Each machine and user has its own local cache file.
 - The evaluation scripts create `GeminiEmbedder` directly and do not use the cache.
 
-### Project structure
+## Project structure
 
 ```
 document-intelligence-rag/
@@ -254,26 +273,7 @@ document-intelligence-rag/
 └── streamlit_app.py
 ```
 
-## Technologies
-
-| Purpose | Tool | Version |
-|---|---|---|
-| Language | Python | 3.10+ (tested on 3.12) |
-| LLM and embeddings | `google-genai` (Gemini API) | 3.11.1 |
-| Vector database | `pinecone` | 11.0.0 |
-| PDF text extraction | `pymupdf` (PyMuPDF) | 2.3 |
-| User interface | `streamlit` | 1.68.0 |
-| Environment variables | `python-dotenv` | 1.2.4 |
-| Tests | `pytest` | 9.2.0 |
-
-Defaults:
-- Answer model: `gemini-2.5-flash`
-- Embedding model: `gemini-embedding-001`, `output_dimensionality=768`
-- Pinecone index: serverless, metric `cosine`, dimension 768, cloud `aws`, region `us-east-1`
-
-The embedding dimension and the Pinecone index dimension must be equal. `EMBEDDING_DIMENSION` sets both. The app refuses to use an index with a different dimension or metric.
-
-## Installation (macOS)
+## Installation and configuration
 
 ### 1. Get the code
 
@@ -292,7 +292,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-On later sessions, run `source .venv/bin/activate` again.
+On later sessions, run `source .venv/bin/activate` again. On Windows, activate with `.venv\Scripts\activate`.
 
 ### 3. Configure environment variables
 
@@ -312,7 +312,7 @@ Open `.env` and set the real values. Never commit `.env`; it is listed in `.giti
 | `GEMINI_EMBED_MAX_RETRIES` | No | `5` | Extra attempts after a rate-limit or server error |
 | `EMBEDDING_CACHE_PATH` | No | `data/embedding_cache.sqlite3` | Local SQLite file for cached question embeddings |
 | `PINECONE_API_KEY` | Yes | - | Pinecone API key |
-| `PINECONE_INDEX_NAME` | No | `document-intelligence` | Pinecone index name |
+| `PINECONE_INDEX_NAME` | No | `document-intelligence` | Pinecone index name. The live demo uses `vanshikarathore` |
 | `PINECONE_CLOUD` | No | `aws` | Cloud for a new index |
 | `PINECONE_REGION` | No | `us-east-1` | Region for a new index |
 | `PINECONE_NAMESPACE` | No | `documents` | Namespace that holds document chunks in local mode. Ignored in demo mode |
@@ -341,7 +341,7 @@ Open `.env` and set the real values. Never commit `.env`; it is listed in `.giti
 
 The app never creates an index by itself. It only creates one when you click the button or run the command above. It deletes only chunks with the matching `doc_id` in `PINECONE_NAMESPACE`.
 
-## Run the application
+## Running the application
 
 ### Streamlit UI
 
@@ -370,7 +370,7 @@ python -m app.main ask "What is the refund policy?" # answer with sources
 python -m app.main delete <doc_id or prefix>        # delete one document's chunks
 ```
 
-## Public portfolio demo mode
+## Public demo deployment
 
 Local mode is the default and keeps all existing upload, delete, and admin controls. Public demo mode is a separate read-only mode for sharing the project on Streamlit Community Cloud.
 
@@ -404,16 +404,31 @@ APP_MODE=demo streamlit run streamlit_app.py
 
 The demo mode does not add login or per-visitor rate limiting. The public URL can be used to ask questions and consume Gemini quota, so share it as a portfolio demo only.
 
-## Deploy to Streamlit Community Cloud
+### Deploy to Streamlit Community Cloud
 
 The public demo is deployed on Streamlit Community Cloud at <https://document-intelligence-ragghhj.streamlit.app/> from the `main` branch of this repository. To deploy your own copy, follow the steps below. Deployment is an account action you must perform yourself.
+
+### Live deployment and example configuration
+
+The live app at <https://document-intelligence-ragghhj.streamlit.app/> uses these settings, checked on the deployed app:
+
+| Setting | Live demo value |
+|---|---|
+| Pinecone index | `vanshikarathore` |
+| Pinecone namespace | `public-demo` (forced by demo mode) |
+| Pinecone region | `us-east-1` |
+| Answer model | `gemini-2.5-flash` |
+| Embedding model | `gemini-embedding-001` (768 dimensions) |
+| Allowlisted documents | `public-demo-handbook.pdf`, `os.pdf`, `sample.pdf` |
+
+The example configuration below uses `PINECONE_INDEX_NAME = "document-intelligence"`. That name is only the default for new local setups. It is not the index used by the live demo. The live demo uses `vanshikarathore` instead. If you deploy your own copy, put your own index name in the secrets; the app checks the index dimension and metric before it is used.
 
 ### Deployment settings
 
 - Repository and branch: `vanshi13rathore/document-intelligence-rag`, branch `main`.
 - Entry point: `streamlit_app.py` at the repository root.
-- Python: 3.12 (the version tested by CI); install command uses `requirements.txt`.
-- Required secrets: the TOML values below. Paste them into the Streamlit Cloud app's **Settings > Secrets** panel. They are placeholders only; use your real keys there and never commit them. Do not put real keys in `.env.example` or in source code.
+- Python: 3.12 (the version tested by CI); packages install from `requirements.txt`.
+- Required secrets: the example TOML values below. Paste them into the Streamlit Cloud app's **Settings > Secrets** panel. They are placeholders only; use your real keys and your own index name there, and never commit them. Do not put real keys in `.env.example` or in source code.
 
 ```toml
 APP_MODE = "demo"
@@ -434,7 +449,7 @@ HISTORY_MAX_TURNS = 6
 MAX_FILE_SIZE_MB = 20
 ```
 
-`PINECONE_NAMESPACE` is intentionally left out because demo mode always forces `public-demo`. The app reads Streamlit secrets in addition to environment variables. Environment variables take precedence when both exist. A local `.streamlit/secrets.toml` file is ignored by `.gitignore`; keep it private and do not commit it.
+`PINECONE_NAMESPACE` is intentionally left out because demo mode always forces `public-demo`. The app reads Streamlit secrets in addition to environment variables. Environment variables, including values loaded from a local `.env` file, take precedence when both exist. On Streamlit Community Cloud there is no local `.env` file, so the secrets are used. A local `.streamlit/secrets.toml` file is ignored by `.gitignore`; keep it private and do not commit it.
 
 ### Deployment steps
 
@@ -446,7 +461,7 @@ MAX_FILE_SIZE_MB = 20
 
 Do not deploy with `APP_MODE` unset or set to `local`: local mode intentionally includes upload and delete controls and is not safe for public use.
 
-## Retrieval evaluation
+## Retrieval evaluation: methodology and limitations
 
 The evaluation module checks retrieval quality without changing the production pipeline. It does not change `TOP_K`, `MIN_SIMILARITY_SCORE`, chunking, embeddings, or ingestion. It uses the chunks that are already indexed in Pinecone and only reads from the index.
 
@@ -540,7 +555,7 @@ Limitations of this small dataset:
 - Scores depend on this embedding model, this index, and this document. Thresholds may not transfer to other documents or models.
 - The analysis does not measure answer generation quality. Check answers separately before changing settings.
 
-## Run the tests
+## Testing
 
 ```bash
 source .venv/bin/activate
@@ -562,7 +577,7 @@ The tests do not need real API keys or network access. Gemini and Pinecone calls
 - Demo mode: authored sample PDF, forced `public-demo` namespace from secrets, read-only pipeline guard, blocked demo admin commands, and seeder guards for local mode and unexpected documents
 - Full pipeline: ingest, reuse, resumable partial failures, stale chunk cleanup, interrupted rename recovery, final verification, scoped ask/stream, refusal sources, and history
 
-## Security notes
+## Security considerations
 
 - **Local mode:** there is no login or access control. Anyone who can open the app can upload, ask questions, and delete documents. Do not expose local mode publicly.
 - **Public demo mode:** there is no login either, but the UI, pipeline, CLI, and seeder restrict visitors to read-only questions about allowlisted demo documents in the separate `public-demo` namespace. The demo does not expose personal documents or `resume.pdf`. Anyone with the demo URL can consume your Gemini quota, so monitor usage and share the link as a portfolio demo.

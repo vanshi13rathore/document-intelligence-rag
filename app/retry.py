@@ -113,8 +113,8 @@ def find_retry_delay(data: Any) -> float | None:
 def parse_retry_delay(exc: BaseException) -> float | None:
     """Return the wait time in seconds that Gemini asked for, if present.
 
-    Reads Google RPC ``RetryInfo.retryDelay`` from the error details, the
-    ``Retry-After`` response header, and finally the error text.
+    Checks the ``Retry-After`` response header first, then Google RPC
+    ``RetryInfo.retryDelay`` in the error details, and finally the error text.
     """
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
