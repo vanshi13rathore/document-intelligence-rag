@@ -119,40 +119,51 @@ The embedding dimension and the Pinecone index dimension must be equal. `EMBEDDI
 
 ```mermaid
 flowchart TD
-    subgraph CLIENT["Streamlit UI / CLI"]
-        UP["Upload PDF"]
+    subgraph CLIENT["Client: Streamlit UI / CLI"]
+        UPLOAD["Upload or ingest PDF"]
         ASK["Ask question"]
     end
 
     subgraph INGEST["Ingestion"]
-        PDF["pdf_loader.py<br/>PyMuPDF text per page"]
-        CH["chunker.py<br/>size + overlap, metadata"]
+        PDF["pdf_loader.py - extract page text"]
+        CH["chunker.py - chunks with metadata"]
         PDF --> CH
     end
 
-    subgraph EMBED["Embeddings (Gemini)"]
+    subgraph EMBED["Gemini embeddings"]
         ED["embed_documents"]
         EQ["embed_query"]
     end
 
-    subgraph VDB["Pinecone index (one namespace)"]
-        IDX[("vectors + metadata<br/>doc_id, filename, page,<br/>chunk_index, text")]
+    subgraph RETRIEVE["Retrieval"]
+        RET["Retriever - top_k and min score"]
     end
 
-    subgraph GEN["Answer generation (Gemini)"]
-        AG["answer_generator.py<br/>system rules + excerpts + history"]
+    subgraph VDB["Pinecone index"]
+        IDX[("vectors and metadata, one namespace")]
     end
 
-    UP --> PDF
+    subgraph GEN["Gemini answer generation"]
+        AG["answer_generator.py - system rules, excerpts, history"]
+    end
+
+    UPLOAD --> PDF
     CH --> ED
     ED --> IDX
 
     ASK --> EQ
-    EQ --> IDX
-    IDX -->|"top_k, min score"| AG
-    AG --> ANS["Answer + sources<br/>(file name, page number)"]
-    HIST["Chat history"] --> AG
-    ANS --> HIST
+    EQ --> RET
+    RET -->|"query vector and optional doc_id filter"| IDX
+    IDX -->|"top_k nearest chunks"| RET
+    RET -->|"source chunks at or above min score"| AG
+
+    AG -->|"Streamlit: raw text chunks"| STREAM["Live text as it arrives - replaced after citation cleanup"]
+    AG -->|"final text, citations cleaned"| ANS["Generated response text with page citations"]
+    RET -->|"chunks passed to the model"| SRC["Sources: unique filename and page from chunks"]
+    ANS --> SHOWN["Answer shown in Streamlit or CLI"]
+    SRC -->|"shown only when the answer uses the excerpts"| SHOWN
+    SHOWN -->|"Streamlit only: answer text, max_turns limit"| HIST["Chat history - browser session"]
+    HIST -->|"earlier turns"| AG
 ```
 
 ### RAG workflow
